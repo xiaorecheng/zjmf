@@ -20,7 +20,7 @@ use Throwable;
 
 final class BusinessDatabaseUpgrade
 {
-    public const VERSION = 'removed-driver-retirement-20261218';
+    public const VERSION = 'epay-gateway-restore-20261227';
     private const HISTORY = 'database_upgrade_history';
 
     public function preview(): array
@@ -81,6 +81,7 @@ final class BusinessDatabaseUpgrade
                 $run('client_navigation', app(\App\Services\System\ClientNavigationData::class)->ensure(...));
                 $run('driver_lifecycle', app(\App\Services\System\DriverLifecycleData::class)->ensure(...));
                 $run('removed_drivers', app(\App\Services\System\DriverLifecycleData::class)->retireRemovedPackage(...));
+                $run('returned_drivers', app(\App\Services\System\DriverLifecycleData::class)->restoreReturnedPackage(...));
                 $permissions = $run('permissions_data', static function (): array {
                     $normalization = app(RuleNormalization::class);
                     return $normalization->apply($normalization->preview()['fingerprint']);

@@ -22,8 +22,16 @@ final class DriverLifecycleData
      * stay byte-identical.
      */
     public const REMOVED_FROM_PACKAGE = [
-        'alipay', 'wxpay', 'epayalipay', 'epaybank', 'epayqqpay', 'epaywxpay',
-        'usercustom', 'usercustom16',
+        'alipay', 'wxpay', 'usercustom', 'usercustom16',
+    ];
+
+    /**
+     * Gateways that returned to the package after an earlier removal conversion
+     * marked them retired. Stored in DriverLifecycle::identity() form like
+     * REMOVED_FROM_PACKAGE.
+     */
+    public const RETURNED_TO_PACKAGE = [
+        'epayalipay', 'epaybank', 'epayqqpay', 'epaywxpay',
     ];
 
     public function ensure(): void
@@ -142,6 +150,28 @@ final class DriverLifecycleData
                     }
                 })->update(['defaultgateway' => '']);
             }
+        });
+        app(SiteDataCache::class)->clear();
+    }
+
+    /**
+     * Re-enable the gateways that returned to the package.
+     *
+     * retireRemovedPackage() promoted these identities to retired and disabled
+     * leftover plugin rows. The plugins ship again, so reopen the retired
+     * lifecycle rows; already active rows keep their state, and plugin rows stay
+     * disabled so a payment channel is never switched on without the
+     * administrator's choice.
+     */
+    public function restoreReturnedPackage(): void
+    {
+        if (!Schema::hasTable(DriverLifecycle::TABLE)) {
+            return;
+        }
+        DB::transaction(function (): void {
+            DB::table(DriverLifecycle::TABLE)->where('module', 'gateways')
+                ->whereIn('name', self::RETURNED_TO_PACKAGE)->where('state', 'retired')
+                ->update(['state' => 'active']);
         });
         app(SiteDataCache::class)->clear();
     }
