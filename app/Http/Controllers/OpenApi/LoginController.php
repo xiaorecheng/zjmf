@@ -125,7 +125,7 @@ class LoginController extends \cmf\controller\HomeBaseController
 			$plugins[] = [
 				"name" => $plugin["title"],
 				"dirName" => $plugin["name"],
-				"url" => request()->domain() . "/oauth/url/" . $plugin["name"],
+				"url" => $this->request->domain() . "/oauth/url/" . $plugin["name"],
 				"img" => base64EncodeImage($oauth_img),
 			];
 		}
@@ -142,6 +142,7 @@ class LoginController extends \cmf\controller\HomeBaseController
 	 */
 	public function registerPage()
 	{
+		$dataRegister = [];
 		$register_email = intval(configuration("allow_register_email"));
 		$register_email_register_code = intval(configuration("allow_email_register_code"));
 		$register_phone = intval(configuration("allow_register_phone"));
@@ -154,14 +155,9 @@ class LoginController extends \cmf\controller\HomeBaseController
 		if ($register_phone) {
 			$dataRegister["register_phone"]["captcha"] = intval($register_phone_captcha);
 			$dataRegister["register_phone"]["code"] = 1;
-		}
-		if (!!sendGlobal()) {
-			$dataRegister["sms_country"] = \getCountryCode();
-		} else {
-			if ($dataRegister["allow_login_phone"] == 1) {
-				$dataRegister["sms_country"][0]["phone_code"] = "+86";
-				$dataRegister["sms_country"][0]["link"] = "+86(中国)";
-			}
+			$dataRegister["sms_country"] = sendGlobal() ? \getCountryCode() : [
+				["phone_code" => "+86", "link" => "+86(中国)"],
+			];
 		}
 		if (configuration("sale_reg_setting") == 2) {
 			$dataRegister["sale"] = db("user")->field("id,user_nickname,user_email")->where("is_sale", 1)->where("sale_is_use", 1)->select()->toArray();
@@ -182,6 +178,7 @@ class LoginController extends \cmf\controller\HomeBaseController
 	 */
 	public function pwresetPage()
 	{
+		$dataPwreset = [];
 		$login_email = intval(configuration("allow_login_email"));
 		$login_phone = intval(configuration("allow_login_phone"));
 		$allow_phone_forgetpwd_captcha = (int) app(CaptchaManager::class)->isRequired("allow_phone_forgetpwd_captcha");

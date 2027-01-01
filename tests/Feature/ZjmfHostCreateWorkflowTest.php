@@ -33,6 +33,7 @@ class ZjmfHostCreateWorkflowTest extends TestCase
             'host_config_options', 'product_config_options', 'product_config_options_sub', 'products', 'servers',
             'user', 'zjmf_finance_api', 'zjmf_pushhost',
         ]);
+        (require database_path('migrations/2026_12_30_000001_create_finance_host_purchases.php'))->up();
         Schema::create('options', fn (Blueprint $table) => $table->id());
         DB::table('configuration')->insert(['setting' => 'cookie_clientarea_nmae', 'value' => 'upstream-create-fixture']);
         DB::table('clients')->insert(['id' => 7, 'status' => 1, 'email' => 'customer@example.invalid']);
@@ -78,7 +79,7 @@ class ZjmfHostCreateWorkflowTest extends TestCase
                 $this->assertSame(1, $data['enough']);
                 $this->assertDatabaseHas('host', ['id' => 42, 'dcimid' => 69, 'domainstatus' => 'Pending']);
 
-                return ['status' => '1001', 'msg' => '支付完成', 'data' => ['hostid' => [69]]];
+                return ['status' => '1001', 'msg' => '支付完成', 'data' => ['hostid' => [69], 'invoiceid' => '73', 'paid' => '1']];
             },
         ]);
 
@@ -133,7 +134,7 @@ class ZjmfHostCreateWorkflowTest extends TestCase
                 $this->assertSame(73, $data['invoiceid']);
                 $this->assertSame(1, $data['use_credit_limit']);
 
-                return ['status' => 1001, 'msg' => '授信支付完成', 'data' => ['hostid' => [69]]];
+                return ['status' => 1001, 'msg' => '授信支付完成', 'data' => ['hostid' => [69], 'invoiceid' => 73, 'PayStatus' => 'Paid']];
             },
         ]);
 
@@ -233,6 +234,37 @@ class ZjmfHostCreateWorkflowTest extends TestCase
         ];
     }
 
+    public function test_checkout_failure_requires_manual_retry_and_reuses_supplier_instance(): void
+    {
+        $this->createProductEditTables(['run_maping', 'orders', 'server_groups']);
+        DB::table('orders')->insert(['id' => 81, 'uid' => 7, 'status' => 'Pending']);
+        DB::table('host')->where('id', 42)->update(['orderid' => 81, 'regdate' => time(), 'nextduedate' => 1900000000]);
+        $payload = app(\App\Services\Logic\CheckoutHostCreation::class)->prepare(42, 81, '');
+        $this->mock(ClientNotifications::class)->shouldReceive('smsRecipient')->once()->andReturn(false);
+        $this->mockUpstream([
+            '/user_info#first' => ['status' => 200],
+            '/cart/clear#first' => ['status' => 200, 'hostid' => 69, 'invoiceid' => 73],
+            '/apply_credit' => ['status' => 400, 'msg' => '余额不足'],
+            '/get_invoices_detail' => self::invoice('Paid'),
+            '/host/header' => ['status' => 200, 'data' => ['host_data' => ['id' => 69, 'productid' => 31, 'domainstatus' => 'Active']]],
+        ]);
+        $worker = new \app\queue\job\AutoCreate();
+        $this->assertFalse($worker->handle($payload));
+        $this->assertDatabaseHas('host', ['id' => 42, 'dcimid' => 69, 'domainstatus' => 'Pending']);
+        $this->assertFalse($worker->handle($payload));
+        $this->assertCount(3, $this->events);
+        $task = DB::table('run_maping')->sole();
+        $request = LegacyRequest::create('https://customer.example.invalid/admin/run_map/repeat_task', 'POST', ['rm_id' => $task->id]);
+        $this->app->instance('request', $request);
+        $controller = (new \ReflectionClass(RunMapController::class))->newInstanceWithoutConstructor();
+        $reply = $controller->repeatTask(new \think\Request($request))->getData(true);
+        $this->assertSame(200, $reply['status'], $reply['msg']);
+        $this->assertTrue($worker->handle($payload));
+        $this->assertSame(['/user_info', '/cart/clear', '/apply_credit', '/get_invoices_detail', '/host/header'], $this->events);
+        $this->assertDatabaseHas('host', ['id' => 42, 'dcimid' => 69, 'domainstatus' => 'Active', 'nextduedate' => 1900000000]);
+        $this->assertSame(1, (int) DB::table('run_maping')->sole()->status);
+    }
+
     private function retryTask(): array
     {
         $this->createProductEditTables(['run_maping', 'server_groups']);
@@ -267,6 +299,7 @@ class ZjmfHostCreateWorkflowTest extends TestCase
             '/user_info' => ['status' => 200],
             '/cart/clear' => ['status' => 200, 'hostid' => 69, 'invoiceid' => 73],
             '/apply_credit' => ['status' => 1001, 'data' => ['hostid' => [69]]],
+            '/get_invoices_detail' => self::invoice('Paid'),
             '/host/header' => ['status' => 200, 'data' => ['host_data' => [
                 'id' => 69, 'productid' => 31, 'domainstatus' => 'Active', 'dedicatedip' => '192.0.2.9',
                 'port' => 2222, 'nextduedate' => 1800000000,
@@ -276,7 +309,7 @@ class ZjmfHostCreateWorkflowTest extends TestCase
         $result = $this->retryTask();
         $this->assertSame(200, $result['status']);
         $this->assertSame('主机已激活', $result['msg']);
-        $this->assertSame(['/user_info', '/cart/clear', '/apply_credit', '/host/header'], $this->events);
+        $this->assertSame(['/user_info', '/cart/clear', '/apply_credit', '/get_invoices_detail', '/host/header'], $this->events);
         $this->assertDatabaseHas('host', ['id' => 42, 'dcimid' => 69, 'domainstatus' => 'Active', 'dedicatedip' => '192.0.2.9',
             'port' => 2222, 'nextduedate' => 1900000000]);
         $this->assertDatabaseHas('run_maping', ['id' => 81, 'status' => 1]);
@@ -393,7 +426,7 @@ class ZjmfHostCreateWorkflowTest extends TestCase
                 $this->assertSame($read ? 'GET' : 'POST', $method);
                 if ($path === '/host/header') {
                     $this->assertSame(['host_id' => 69], $data);
-                    $this->assertSame(5, $timeout);
+                    $this->assertSame(str_contains(array_key_first($steps), '#cron') ? 30 : 5, $timeout);
                 }
                 if ($path === '/get_invoices_detail') {
                     $this->assertSame(['id' => 73], $data);

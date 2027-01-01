@@ -52,12 +52,13 @@ trait HostCreation
 		return $this->createLocked($id, $ip);
 	}
 
-	public function createForCheckout(int $id, string $ip, int $orderId): array
+	public function createForCheckout(int $id, string $ip, int $orderId, bool $fromQueue = false): array
 	{
-		return $this->createLocked($id, $ip, $orderId);
+		// An admin-originated automatic delivery is not an explicit supplier retry.
+		return $this->createLocked($id, $ip, $orderId, adminRetry: $this->is_admin && !$fromQueue);
 	}
 
-	private function createLocked($id, $ip, ?int $orderId = null, ?int $retryOwner = null)
+	private function createLocked($id, $ip, ?int $orderId = null, ?int $retryOwner = null, bool $adminRetry = false)
 	{
 		$createLock = Cache::lock("HOST_DEFAULT_ACTION_CREATE_" . $id, 300);
 		if (!$createLock->get()) {
@@ -70,7 +71,8 @@ trait HostCreation
 			if ($orderId !== null) {
 				$host = $host ? HostUpstreamBinding::apply($host) : [];
 				return app(CheckoutHostCreation::class)->execute($id, $orderId, $ip, $host,
-					fn () => $this->provisionLocked($id, $ip, $host));
+					fn () => $this->provisionLocked($id, $ip, $host, $adminRetry && $host['api_type'] === 'zjmf_api'),
+					adminRetry: $adminRetry);
 			}
 			if (!$host) {
 				return $this->pendingResourceRetry
@@ -88,6 +90,7 @@ trait HostCreation
 				}
 			}
 			if ($this->pendingResourceRetry && ($host["domainstatus"] !== "Pending" || (int) $host["dcimid"] !== 0
+				|| ($host["billingcycle"] === "free" && !CheckoutHostCreation::freeHostEligible((int) $id))
 				|| $host["api_type"] !== "resource" || !HostUpstreamBinding::resourceMatchesProduct($host))) {
 				return ["status" => 200, "msg" => "实例绑定或状态已变更，跳过重试", "skipped" => true];
 			}
@@ -105,7 +108,7 @@ trait HostCreation
 
 	private function provisionLocked($id, $ip, array $host, bool $financeRetry = false): array
 	{
-		$result = $this->createWithModule($id, $ip, $host);
+		$result = $this->createWithModule($id, $ip, $host, $financeRetry);
 		if ($financeRetry && isset($result['pending_finance_id'])) {
 			return UpstreamHostActivation::afterRetry($host, $result['pending_finance_id']);
 		}
@@ -119,12 +122,13 @@ trait HostCreation
 		return $result;
 	}
 
-	private function createWithModule($id, $ip, array $host)
+	private function createWithModule($id, $ip, array $host, bool $financeRetry)
 	{
 		$binding = HostUpstreamBinding::snapshot($host);
 		$provision = app(Provision::class);
 		$provision->is_admin = $this->is_admin;
 		$module_res = HostDriverDispatcher::run("create", $host, $this->is_admin, [
+			"finance_retry" => $financeRetry,
 			"downstream" => fn () => $this->prepareZjmfDownstream($id),
 			"remember" => fn (int $remoteId, bool $active) => $this->rememberZjmfHost($id, $host, $binding, $remoteId, $active),
 		], $provision);

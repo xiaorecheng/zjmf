@@ -5,6 +5,7 @@ namespace App\Services\Orders;
 use App\Services\Pricing\PromotionUsage;
 use App\Services\Cart\CheckoutCartInput;
 use App\Services\Products\StockAvailability;
+use Illuminate\Support\Facades\DB;
 
 final class AdminOrderCreation
 {
@@ -22,6 +23,7 @@ final class AdminOrderCreation
 		if (!in_array($payment, array_column(gateway_list(), "name"))) {
 			return jsonrule(["status" => 400, "msg" => lang("支付方式无效")]);
 		}
+		$promo = null;
 		if (!empty($param["promo_code"])) {
 			$promo = \App\Support\ThinkDbBridge::name("promo_code")->where("code", $param["promo_code"])->find();
 			if (empty($promo) || !PromotionUsage::allows($promo, PromotionUsage::PURCHASE)) {
@@ -29,13 +31,11 @@ final class AdminOrderCreation
 			}
 		}
 		$status = $param["status"] ?? "";
-		if (!in_array($status, array_keys(config("domainstatus")))) {
-			return jsonrule(["status" => 400, "msg" => lang("订单状态错误")]);
+		$invoiceOption = $param["admingenerateinvoice"] ?? 0;
+		if ($error = $this->orderOptionsError($status, $invoiceOption, $param["ops"] ?? null)) {
+			return jsonrule(["status" => 400, "msg" => $error]);
 		}
 		$reserveStock = in_array($status, ["Pending", "Active", "Suspended"], true);
-		if (!is_array($param["ops"] ?? null) || empty($param["ops"][0])) {
-			return jsonrule(["status" => 400, "msg" => lang("未选择产品")]);
-		}
 		$currencyInfo = AdminOrderBilling::currency($user_info);
 		if (!$currencyInfo) {
 			return jsonrule(["status" => 400, "msg" => "客户币种未配置"]);
@@ -46,7 +46,7 @@ final class AdminOrderCreation
 		$one_time = false;
 		$line_pricing = new AdminOrderLinePricing();
 		$all_product_pay_type = [];
-		$product_names = [];
+		$product_names = $product_items = [];
 		foreach ($param["ops"] as $k => $v) {
 			if (!is_array($v)) {
 				return jsonrule(["status" => 400, "msg" => lang("错误的购买周期")]);
@@ -175,20 +175,20 @@ final class AdminOrderCreation
 			}
 			$product_item["invoices_items"][] = ["uid" => $uid, "type" => "host", "description" => implode("\n", $item_desc), "description2" => implode("\n", $item_desc_home), "amount" => $initialOverride ?? $price_cycle, "due_time" => $nextduedate, "payment" => $payment];
 			$rule = getSaleProductUser($pid, $uid);
-			$sale = $line_pricing->sale($catalog, $rule, $initialOverride, $renewalOverride, $one_time ? null : ($promo ?? null));
+			$sale = $line_pricing->sale($catalog, $rule, $initialOverride, $renewalOverride, $one_time ? null : $promo);
 			$product_item["flag"] = $rule && $initialOverride === null && $sale["subtotal"] > 0 ? 1 : 0;
 			$product_item["flag_cycle"] = $billingcycle;
 			if ($sale["client_discount"] > 0) {
 				$product_item["invoices_items"][] = ["uid" => $uid, "type" => "discount", "description" => "客戶折扣", "description2" => "客戶折扣", "amount" => "-" . $sale["client_discount"], "due_time" => $nextduedate, "payment" => $payment];
 			}
-			$total = bcadd($total, bcmul($sale["total"], $qty, 2), 2);
+			$total = bcadd($total, bcmul($sale["total"], (string) $qty, 2), 2);
 			$discount_pricing = $sale["promotion_discount"];
 			$product_item["promoid"] = 0;
-			if ($discount_pricing > 0) {
+			if ($promo && $discount_pricing > 0) {
 				$one_time = $promo["one_time"] == 1;
 				$uses = $one_time ? 1 : $qty;
 				$promo_used += $uses;
-				$total = bcsub($total, bcmul($discount_pricing, $uses, 2), 2);
+				$total = bcsub($total, bcmul($discount_pricing, (string) $uses, 2), 2);
 				$description = promoCodeDesc($promo);
 				$promo_item = ["uid" => $uid, "type" => "promo", "description" => $description, "description2" => $description, "amount" => "-" . $discount_pricing, "due_time" => $nextduedate, "payment" => $payment];
 				if ($one_time) {
@@ -211,8 +211,7 @@ final class AdminOrderCreation
 			$result["msg"] = implode("\n", $product_error);
 			return jsonrule($result);
 		}
-		$total = $total > 0 ? $total : 0;
-		$subtotal = $total;
+		$subtotal = $total = $total > 0 ? $total : 0;
 		$order_data = ["uid" => $uid, "ordernum" => cmf_get_order_sn(), "status" => $status, "create_time" => time(), "update_time" => 0, "amount" => $total, "payment" => $payment];
 		if ($promo_used > 0) {
 			$order_data["promo_code"] = $promo["code"];
@@ -220,7 +219,6 @@ final class AdminOrderCreation
 			$order_data["promo_value"] = $promo["value"];
 		}
 		$payTypes = array_unique($all_product_pay_type);
-		$invoiceOption = $param["admingenerateinvoice"] ?? 0;
 		$generateInvoice = $invoiceOption && (count($payTypes) != 1 || !in_array("free", $payTypes));
 		$invoiceCredit = $generateInvoice
 			? (empty($param["use_credit"]) ? 0 : min($subtotal, max(0, $user_info["credit"])))
@@ -228,7 +226,7 @@ final class AdminOrderCreation
 		$promotion = $promo_used > 0 ? ["id" => (int) $promo["id"], "uses" => $promo_used] : null;
 		try {
 			$created = (new AdminOrderWriter())->persist(
-				$order_data, $product_items, $reserveStock, $invoiceOption == 1, $invoiceCredit, $promotion,
+				$order_data, $product_items, $reserveStock, $generateInvoice, $invoiceCredit, $promotion,
 				fn (int $orderId) => $log($uid, $orderId),
 			);
 		} catch (\Throwable $e) {
@@ -238,21 +236,30 @@ final class AdminOrderCreation
 		return $this->finishCreatedOrder($created, $product_items, $product_names, $subtotal);
 	}
 
+	private function orderOptionsError(mixed $status, mixed $invoiceOption, mixed $items): ?string
+	{
+		if (!in_array($status, array_keys(config("domainstatus")), true)) {
+			return lang("订单状态错误");
+		}
+		if (!in_array($invoiceOption, [0, 1, "0", "1", false, true], true)) {
+			return "生成账单选项无效";
+		}
+		return !is_array($items) || empty($items[0]) ? lang("未选择产品") : null;
+	}
+
 	private function finishCreatedOrder(array $created, array $product_items, array $product_names, int|float|string $subtotal)
 	{
 		$result = ["data" => ["orderid" => $created["order_id"]], "status" => 200, "msg" => lang("创建订单成功")];
 		$hosts = $created["hosts"];
-		$create_after_order = $created["create_after_order"];
-		$create_after_pay = $created["create_after_payment"];
 		$invoiceid = $created["invoice_id"];
 		$total = $created["total_due"];
 		$curl_multi_data = [];
 		if ($subtotal != 0) {
 			foreach ($hosts as $h) {
 				if ($h["billingcycle"] != "free") {
-					$arr_admin = ["relid" => $h["hid"], "name" => "【管理员】新订单通知", "type" => "invoice", "sync" => true, "admin" => true, "ip" => get_client_ip6()];
+					$arr_admin = ["relid" => $h["hid"], "invoice_id" => (int) $invoiceid, "name" => "【管理员】新订单通知", "type" => "invoice", "sync" => true, "admin" => true, "ip" => get_client_ip6()];
 					$curl_multi_data[count($curl_multi_data)] = ["url" => "async", "data" => $arr_admin];
-					$arr_client = ["relid" => $h["hid"], "name" => "新订单通知", "type" => "invoice", "sync" => true, "admin" => false, "ip" => get_client_ip6()];
+					$arr_client = ["relid" => $h["hid"], "invoice_id" => (int) $invoiceid, "name" => "新订单通知", "type" => "invoice", "sync" => true, "admin" => false, "ip" => get_client_ip6()];
 					$curl_multi_data[count($curl_multi_data)] = ["url" => "async", "data" => $arr_client];
 				}
 			}
@@ -281,9 +288,8 @@ final class AdminOrderCreation
 				}
 			}
 		}
-		foreach ($create_after_order as $v) {
-			$host_arr = ["hid" => $v, "is_admin" => true];
-			$curl_multi_data[count($curl_multi_data)] = ["url" => "async_create", "data" => $host_arr];
+		foreach ($created["creation_tasks"] as $payload) {
+			$curl_multi_data[] = ["url" => "async_create", "data" => $payload];
 		}
 		if ($total == 0) {
 			if (!empty($invoiceid)) {
@@ -294,10 +300,6 @@ final class AdminOrderCreation
 				} catch (\Throwable $error) {
 					report($error);
 				}
-			} else {
-				foreach ($create_after_pay as $hh) {
-					$curl_multi_data[count($curl_multi_data)] = ["url" => "async_create", "data" => ["hid" => $hh]];
-				}
 			}
 			$result["status"] = 200;
 			$result["msg"] = lang("BUY_SUCCESS");
@@ -305,11 +307,13 @@ final class AdminOrderCreation
 			$result["status"] = 200;
 			$result["data"]["invoiceid"] = $invoiceid;
 		}
-		try {
-			asyncCurlMulti($curl_multi_data);
-		} catch (\Throwable $error) {
-			report($error);
-		}
+		DB::afterCommit(static function () use ($curl_multi_data): void {
+			try {
+				asyncCurlMulti($curl_multi_data);
+			} catch (\Throwable $error) {
+				report($error);
+			}
+		});
 		return jsonrule($result);
 	}
 

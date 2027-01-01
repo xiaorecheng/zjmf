@@ -22,37 +22,16 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Tests\TestCase;
 use think\Request as ThinkRequest;
 
-
-// The production snapshot toggles a MySQL-only buffering flag. SQLite already streams rows.
-class CheckoutRecoverySqlitePdo extends \PDO
-{
-    public function getAttribute(int $attribute): mixed
-    {
-        return $attribute === \PDO::MYSQL_ATTR_USE_BUFFERED_QUERY ? false : parent::getAttribute($attribute);
-    }
-    public function setAttribute(int $attribute, mixed $value): bool
-    {
-        return $attribute === \PDO::MYSQL_ATTR_USE_BUFFERED_QUERY ? true : parent::setAttribute($attribute, $value);
-    }
-}
-
 #[RunTestsInSeparateProcesses]
 #[PreserveGlobalState(false)]
 final class CheckoutHostCreationRecoveryTest extends TestCase
 {
     use ProductEditDatabase;
 
-    protected function refreshApplication()
-    {
-        parent::refreshApplication();
-        DB::connection()->setPdo(new CheckoutRecoverySqlitePdo('sqlite::memory:'));
-    }
-
     protected function setUp(): void
     {
         parent::setUp();
         $this->assertIsolatedTestDatabase();
-        $this->assertSame('sqlite', DB::connection()->getDriverName());
         Queue::fake();
         $this->createCheckoutTables();
         DB::table('clients')->insert(['id' => 7, 'username' => 'Synthetic client', 'currency' => 1]);
@@ -89,6 +68,88 @@ final class CheckoutHostCreationRecoveryTest extends TestCase
         }
         (require database_path('migrations/2026_12_02_000004_create_paid_invoice_effects_table.php'))->up();
 
+    }
+
+    public function test_order_commit_alone_leaves_a_recoverable_task_without_running_completion(): void
+    {
+        $this->seedCart();
+        $order = app(\App\Services\Cart\CheckoutOrderWriter::class)->persist(
+            7, 5, '', '', true, [[
+                'qty' => 1, 'product_config' => [], 'customfields' => [], 'host' => 'fixture.invalid',
+                'password' => '', 'productid' => 11, 'uid' => 7, 'billingcycle' => 'monthly', 'domainstatus' => 'Pending',
+            ]], [], [], false, false, '', null, ['invoice' => '%d %d'], 'failed', static fn ($name) => $name
+        );
+        $this->assertSame(0, DB::transactionLevel());
+        $task = DB::table('run_maping')->sole();
+        $this->assertSame($order['order_id'], CheckoutHostCreation::orderId(json_decode($task->active_type_param, true)));
+        $calls = 0;
+        app(HostDriverDispatcher::class)->register('normal', ['create'], function () use (&$calls): array {
+            $calls++;
+            return ['status' => 200, 'msg' => 'synthetic allocation'];
+        });
+        $this->repeatTask($task->id, 200);
+        $this->assertTrue((new \app\queue\job\AutoCreate())->handle($order['create_after_order'][0]));
+        $this->assertSame(1, $calls);
+    }
+
+    public function test_cron_dispatches_lost_checkout_via_async_and_late_original_message_is_harmless(): void
+    {
+        require_once __DIR__.'/../Fixtures/checkout_recovery_cron_transport.php';
+        DB::table('configuration')->where('setting', 'shd_allow_auto_create_queue')->update(['value' => '0']);
+        $original = $this->seedTrackedHost();
+        $calls = 0;
+        app(HostDriverDispatcher::class)->register('normal', ['create'], function () use (&$calls): array {
+            $calls++;
+            return ['status' => 200, 'msg' => 'synthetic allocation'];
+        });
+        $sent = [];
+        $this->app->instance('test.checkout.cron.transport', function ($batch) use (&$sent) {
+            $sent[] = $batch;
+            return ['status' => 200];
+        });
+        $cron = new \app\admin\command\Cron();
+        DB::table('run_maping')->update(['last_execute_time' => time() - 301]);
+        $cron->fiveMinuteCronJob([]);
+        $cron->fiveMinuteCronJob([]);
+        $this->assertSame([[['url' => 'async_create', 'data' => $original]]], $sent);
+        $worker = new \app\queue\job\AutoCreate();
+        $this->assertTrue($worker->handle($sent[0][0]['data']));
+        $this->assertTrue($worker->handle($original));
+        $this->assertSame(1, $calls);
+        $this->assertSame(1, DB::table('run_maping')->sole()->status);
+        $this->assertDatabaseHas('host', ['id' => 51, 'domainstatus' => 'Active']);
+    }
+
+    public function test_recovery_excludes_unsafe_states_and_changed_orders_or_bindings(): void
+    {
+        $this->seedTrackedHost();
+        $recovery = app(\App\Services\Cron\CheckoutCreationRecovery::class);
+        $params = json_decode(DB::table('run_maping')->sole()->active_type_param, true);
+        $stale = time() - 301;
+        foreach (['started', 'unknown', 'finance_retry', 'completed'] as $state) {
+            DB::table('run_maping')->update(['last_execute_time' => $stale,
+                'active_type_param' => json_encode(array_replace($params, ['state' => $state]))]);
+            $recovery->run();
+        }
+        DB::table('run_maping')->update(['active_type_param' => json_encode($params)]);
+        foreach ([
+            ['orders', 'status', 'Cancelled'], ['orders', 'status', 'Fraud'], ['orders', 'uid', 8],
+            ['orders', 'status', 'Suspend'], ['orders', 'status', 'Terminated'], ['orders', 'delete_time', 1],
+            ['clients', 'id', 8],
+            ['host', 'uid', 8], ['host', 'orderid', 82], ['host', 'productid', 12],
+            ['host', 'domainstatus', 'Suspended'], ['host', 'dcimid', 901],
+            ['products', 'api_type', 'zjmf_api'], ['products', 'zjmf_api_id', 9], ['products', 'upstream_pid', 99],
+            ['run_maping', 'status', 1], ['run_maping', 'active_type', 5], ['run_maping', 'from_type', 400],
+        ] as [$table, $column, $value]) {
+            $before = DB::table($table)->value($column);
+            DB::table($table)->update([$column => $value]);
+            $recovery->run();
+            $this->assertSame($stale, DB::table('run_maping')->value('last_execute_time'), "$table.$column");
+            DB::table($table)->update([$column => $before]);
+        }
+        Queue::assertNothingPushed();
+        $recovery->run();
+        Queue::assertPushed(\App\Jobs\LegacyThinkJob::class, 1);
     }
 
     public static function faultModes(): array { return [['queue'], ['async']]; }
@@ -214,13 +275,38 @@ final class CheckoutHostCreationRecoveryTest extends TestCase
         $task = DB::table('run_maping')->sole();
         $params = json_decode($task->active_type_param, true);
         $params['state'] = 'started';
-        DB::table('run_maping')->where('id', $task->id)->update(['active_type_param' => json_encode($params)]);
         app(HostDriverDispatcher::class)->register('normal', ['create'], function () {
             $this->fail('Unknown running state must not repeat the module call');
         });
-        $this->assertFalse((new \app\queue\job\AutoCreate())->handle($payload));
-        $this->repeatTask($task->id, 400);
+        foreach ([json_encode($params), str_replace('":', '": ', json_encode($params)),
+            json_encode(array_reverse($params, true), JSON_PRETTY_PRINT)] as $encoded) {
+            DB::table('run_maping')->where('id', $task->id)->update(['active_type_param' => $encoded]);
+            $this->assertFalse((new \app\queue\job\AutoCreate())->handle($payload));
+            $this->repeatTask($task->id, 400);
+            $this->assertDatabaseCount('run_maping', 1);
+            $this->assertSame($encoded, DB::table('run_maping')->value('active_type_param'));
+        }
         $this->assertDatabaseHas('run_maping', ['id' => $task->id, 'status' => 0]);
+    }
+
+    public function test_recovery_finds_formatted_json_without_overwriting_legacy_records(): void
+    {
+        $this->seedTrackedHost();
+        $task = DB::table('run_maping')->sole();
+        $encoded = json_encode(array_reverse(json_decode($task->active_type_param, true), true), JSON_PRETTY_PRINT);
+        DB::table('run_maping')->update(['active_type_param' => $encoded, 'last_execute_time' => time() - 310]);
+        $map = new \App\Services\Logic\RunMap();
+        $this->assertTrue($map->saveMap(['host_id' => 51, 'description' => 'legacy', 'active_type_param' => [51, '']], 0, 300, 1));
+        DB::table('run_maping')->where('id', '<>', $task->id)->update(['active_type_param' => '{broken', 'last_execute_time' => 1]);
+        $this->assertDatabaseCount('run_maping', 2);
+        $this->assertSame($encoded, $map->checkoutCreation(51, 81)->active_type_param);
+        $recovery = app(\App\Services\Cron\CheckoutCreationRecovery::class);
+        $recovery->run();
+        $recovery->run();
+        Queue::assertPushed(\App\Jobs\LegacyThinkJob::class, 1);
+        $this->assertTrue(app(CheckoutHostCreation::class)->recordActivation((array) DB::table('host')->sole()));
+        $this->assertDatabaseHas('run_maping', ['id' => $task->id, 'status' => 1]);
+        $this->assertDatabaseHas('run_maping', ['active_type_param' => '{broken', 'status' => 0]);
     }
 
     public function test_cancelled_order_cannot_be_created_by_late_delivery_or_admin_retry(): void
@@ -344,7 +430,8 @@ final class CheckoutHostCreationRecoveryTest extends TestCase
             $table->integer('default')->default(0);
         });
         Schema::create('cart_session', function (Blueprint $table): void {
-            $table->integer('uid')->primary();
+            $table->increments('id');
+            $table->string('uid');
             $table->text('cart_data');
             foreach (['status', 'create_time', 'update_time', 'expire_time'] as $field) {
                 $table->integer($field)->default(0);
@@ -458,7 +545,7 @@ final class CheckoutHostCreationRecoveryTest extends TestCase
         });
         Schema::create('orders', function (Blueprint $table): void {
             $table->increments('id');
-            foreach (['uid', 'invoiceid', 'create_time', 'update_time'] as $field) {
+            foreach (['uid', 'invoiceid', 'create_time', 'update_time', 'delete_time'] as $field) {
                 $table->integer($field)->default(0);
             }
             foreach (['ordernum', 'status', 'payment', 'notes'] as $field) {

@@ -134,6 +134,8 @@ Route::middleware(['zjmf.check'])->group(function () {
         Route::post("bind_email_handle", [App\Http\Controllers\Home\UserController::class, 'bind_email_handle']);
         Route::post("change_email", [App\Http\Controllers\Home\UserController::class, 'change_email']);
         Route::post("change_email_handle", [App\Http\Controllers\Home\UserController::class, 'change_email_handle']);
+        Route::post('mccert/consent', [App\Http\Controllers\Home\MccertController::class, 'consent']);
+        Route::post('mccert/verify', [App\Http\Controllers\Home\MccertController::class, 'verify']);
         Route::get("certifi", [App\Http\Controllers\Home\CertificationController::class, 'Certifi']);
         Route::post("person_certifi_post", [App\Http\Controllers\Home\CertificationController::class, 'personCertifiPost']);
         // Route::post("person_query_post", [App\Http\Controllers\Home\CertificationController::class, 'personQueryPost']);
@@ -308,6 +310,7 @@ Route::middleware(['zjmf.check'])->group(function () {
     Route::post('hosts/{id}/security-groups/{action}', [App\Http\Controllers\Home\SecurityGroupController::class, 'handle'])
         ->whereNumber('id')->whereIn('action', ['create', 'save', 'delete', 'apply', 'unlink']);
     Route::post("provision/default", [App\Http\Controllers\Home\ProvisionController::class, 'execute']);
+    Route::post("provision/upstream-info", [App\Http\Controllers\Home\ProvisionController::class, 'upstreamInfo']);
     Route::post("provision/custom/{id}", [App\Http\Controllers\Home\ProvisionController::class, 'customFunc']);
     Route::get("provision/chart/{id}", [App\Http\Controllers\Home\ProvisionController::class, 'getChartData']);
     Route::post("/provision/button", [App\Http\Controllers\Home\ProvisionController::class, 'execCustomButton']);
@@ -421,6 +424,7 @@ Route::middleware(['user.check'])->group(function () {
     Route::post("set_saler", [App\Http\Controllers\Home\UserController::class, 'setSaler']);
     Route::get("dcim/download", [App\Http\Controllers\Home\DcimController::class, 'download']);
     Route::get("dcim/novnc", [App\Http\Controllers\Home\DcimController::class, 'novncPage']);
+    Route::post("dcim/novnc/paste", [App\Http\Controllers\Home\DcimController::class, 'novncPage']);
     Route::get("product_list_page", [App\Http\Controllers\Home\LoginController::class, 'getProuductlistPage']);
     Route::get("config_general/header", [App\Http\Controllers\Home\IndexController::class, 'getHeader']);
     Route::post("upload_image", [App\Http\Controllers\Home\UploadController::class, 'uploadImage']);

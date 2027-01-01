@@ -88,8 +88,10 @@ class RenewalBalancePaymentMysqlConcurrencyTest extends TestCase
             $this->markTestSkipped('Run with scripts/test-mysql57.sh to verify InnoDB row locks.');
         }
         $this->assertSame('127.0.0.1', config('database.connections.mysql.host'));
-        $this->assertSame(15357, (int) config('database.connections.mysql.port'));
-        $this->assertStringStartsWith('5.7.', DB::selectOne('SELECT VERSION() AS version')->version);
+        $this->assertSame(getenv('ZJMF_TEST_MYSQL_PORT') ?: '15357', (string) config('database.connections.mysql.port'));
+        $this->assertSame(3, DB::table('information_schema.tables')
+            ->whereRaw('TABLE_SCHEMA = DATABASE()')->whereIn('TABLE_NAME', ['invoices', 'clients', 'accounts'])
+            ->where('ENGINE', 'InnoDB')->count());
         DB::statement('SET SESSION innodb_lock_wait_timeout = 10');
         $this->mock(Host::class)->shouldReceive('renew')->with(51)->andReturn(['status' => 200]);
         $invoiceId = $this->createRenewal();

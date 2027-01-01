@@ -4,6 +4,7 @@ namespace App\Services\Cart;
 
 use App\Services\Pricing\PromotionUsage;
 use App\Services\Logic\Invoices;
+use App\Services\Logic\CheckoutHostCreation;
 
 use App\Services\Logic\HostUpstreamBinding;
 use App\Services\Logic\Menu;
@@ -19,7 +20,7 @@ final class CheckoutOrderWriter
      * @param array{order: string, invoice: string} $logFormats
      * @return array{cart_changed: true}|array{existing_host_id: int|string}|array{
      *     order_id: int, invoice_id: int, hosts: list<array{hid: int, billingcycle: string}>,
-     *     create_after_order: list<int>, create_after_payment: list<int>
+     *     create_after_order: list<array>, create_after_payment: list<array>
      * }
      */
     public function persist(
@@ -110,13 +111,12 @@ final class CheckoutOrderWriter
             foreach ($productItems as $item) {
                 $quantity = $item['qty'];
                 $remainingHostPrices = $item['one_time_promo_remainder'] ?? [];
-                $invoiceItems = $item['invoices_items'] ?? [];
                 $configOptions = $item['product_config'];
                 $customFields = $item['customfields'];
                 $hostname = $item['host'];
                 $password = $item['password'];
                 unset(
-                    $item['invoices_items'], $item['product_config'], $item['customfields'], $item['qty'],
+                    $item['product_config'], $item['customfields'], $item['qty'],
                     $item['one_time_promo_remainder'], $item['host'],
                 );
 
@@ -133,15 +133,12 @@ final class CheckoutOrderWriter
                 if (!\App\Services\Products\StockAvailability::reserve($product, $quantity)) {
                     throw new RuntimeException($stockErrorMessage($product['name']));
                 }
-                if (empty($item['payment'])) {
-                    $item['payment'] = $defaultPayment ?? '';
-                }
+                $item['payment'] = empty($item['payment']) ? ($defaultPayment ?? '') : $item['payment'];
+                // Mixed carts need one zero-value delivery line per payment-triggered free host.
+                $invoiceItems = CheckoutHostCreation::invoiceItems($item, $product, $invoiceId, $invoiceData['due_time']);
+                unset($item['invoices_items']);
                 if ($product['api_type'] === 'resource') {
-                    $item['agent_grade'] = resourceUserGradePercent($uid, $productId);
-                    $priceModel = DB::table('res_products')->where('productid', $productId)->value('price_type');
-                    if ($priceModel === 'handling') {
-                        $item['handling'] = (float) configuration('shd_resource_handling_model');
-                    }
+                    $item = $this->resourcePricing($item, $uid, $productId);
                 }
 
                 for ($unit = 0; $unit < $quantity; $unit++) {
@@ -159,9 +156,9 @@ final class CheckoutOrderWriter
                     $hostId = DB::table('host')->insertGetId($item);
                     $hosts[] = ['hid' => $hostId, 'billingcycle' => $item['billingcycle']];
                     if ($product['auto_setup'] === 'order') {
-                        $createAfterOrder[] = $hostId;
-                    } elseif ($product['auto_setup'] === 'payment') {
-                        $createAfterPayment[] = $hostId;
+                        $createAfterOrder[] = app(CheckoutHostCreation::class)->prepare($hostId, $orderId, (string) request()->ip());
+                    } elseif ($product['auto_setup'] === 'payment' && !$createInvoice && $orderData['amount'] == 0) {
+                        $createAfterPayment[] = app(CheckoutHostCreation::class)->prepare($hostId, $orderId, (string) request()->ip());
                     }
                     $this->writeHostChildren($hostId, $invoiceId, $invoiceItems, $configOptions, $customFields);
                 }
@@ -212,6 +209,22 @@ final class CheckoutOrderWriter
                 'create_after_payment' => $createAfterPayment,
             ];
         });
+    }
+
+    private function resourcePricing(array $item, int $uid, int $productId): array
+    {
+        if (!CheckoutEligibility::resourceAvailable()) {
+            throw new RuntimeException(CheckoutChannel::Home->message('resource_unavailable'));
+        }
+        $percent = resourceUserGradePercent($uid, $productId);
+        if (!is_numeric($percent) || !is_finite((float) $percent) || $percent < 0) {
+            throw new RuntimeException('资源池商品价格不可用');
+        }
+        $item['agent_grade'] = $percent;
+        if (DB::table('res_products')->where('productid', $productId)->value('price_type') === 'handling') {
+            $item['handling'] = (float) configuration('shd_resource_handling_model');
+        }
+        return $item;
     }
 
     private function writeHostChildren(

@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\Home;
 
+use App\Services\Billing\Core\GatewayOverpayments;
+use App\Services\Billing\Core\GatewayReceipt;
 use App\Services\Billing\Core\PaidInvoicePublication;
 use App\Services\Logic\Currencies;
 use App\Services\Logic\InvoiceBalance;
@@ -59,8 +61,9 @@ class OrderController extends CommonController
 		try {
 			return DB::transaction(function () use ($invoiceId, $received, $gateway, $currency, $paidTime, $transactionId): bool {
 				$invoice = ThinkDbBridge::name("invoices")->where("id", $invoiceId)->where("delete_time", 0)->lock()->find();
+				$receipt = new GatewayReceipt($invoiceId, $transactionId, $gateway, $currency, $received, $paidTime);
 				if (!$invoice) {
-					return false;
+					return $receipt->previous() ?? $receipt->reviewRenumbered();
 				}
 				$uid = $invoice["uid"];
 				$combination = app(InvoiceCombination::class);
@@ -68,17 +71,12 @@ class OrderController extends CommonController
 					&& in_array($invoice["status"], InvoiceBalance::PAYABLE_STATUSES, true)
 					&& empty($invoice["is_delete"]) && $combination->canPay($invoice);
 				$client = ThinkDbBridge::name("clients")->field("credit,currency")->where("id", $uid)->lock()->find();
-				// A current read sees receipts booked while waiting for the client lock.
-				$receipt = ThinkDbBridge::name("accounts")->where("trans_id", $transactionId)->lock()->find();
-				if ($receipt) {
-					return (int) $receipt["invoice_id"] === $invoiceId
-						&& (int) $receipt["delete_time"] === 0
-						&& strcasecmp((string) $receipt["gateway"], $gateway) === 0
-						&& ($receipt["gateway_currency"] ?? $receipt["currency"]) === $currency
-						&& bccomp((string) ($receipt["gateway_amount"] ?? $receipt["amount_in"]), $received, 2) === 0;
+				$previous = $receipt->previous();
+				if ($previous !== null) {
+					return $previous;
 				}
 				if (!$canBook || !$client) {
-					return false;
+					return $receipt->reviewRenumbered();
 				}
 				$selectedGateway = (string) $invoice["payment"];
 				if ($selectedGateway === "" || strcasecmp($selectedGateway, $gateway) !== 0) {
@@ -104,7 +102,7 @@ class OrderController extends CommonController
 				$settled = bccomp($received, $cashRequired, 2) >= 0;
 				$now = time();
 
-				ThinkDbBridge::name("accounts")->insertGetId([
+				$receiptId = ThinkDbBridge::name("accounts")->insertGetId([
 					"uid" => $uid, "currency" => $clientCurrency, "gateway" => $selectedGateway, "create_time" => $now,
 					"pay_time" => $paidTime, "amount_in" => $received, "amount_out" => 0, "fees" => 0,
 					"rate" => 1, "refund" => 0, "trans_id" => $transactionId,
@@ -116,8 +114,12 @@ class OrderController extends CommonController
 					$wallet = ThinkDbBridge::name("clients")->where("id", $uid);
 					$overpayment = bcsub($received, $cashRequired, 2);
 					if (bccomp($overpayment, "0", 2) > 0) {
-						$wallet->setInc("credit", (float) $overpayment);
-						credit_log(["uid" => $uid, "desc" => "Invoice #{$invoiceId} Overpayment", "amount" => $overpayment, "relid" => $invoiceId, "operation_type" => "overpayment", "invoice_id" => $invoiceId]);
+						if ($wallet->setInc("credit", $overpayment) !== 1
+							|| !credit_log(["uid" => $uid, "desc" => "Invoice #{$invoiceId} Overpayment", "amount" => $overpayment,
+								"relid" => $invoiceId, "operation_type" => "overpayment", "invoice_id" => $invoiceId,
+								"notes" => GatewayOverpayments::reference($receiptId)])) {
+							throw new \RuntimeException("Could not post gateway overpayment");
+						}
 					}
 					if (bccomp($walletCredit, "0", 2) > 0) {
 						$wallet->setDec("credit", (float) $walletCredit);

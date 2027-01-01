@@ -4,7 +4,9 @@ namespace App\Services\Database;
 
 use App\Services\AgentIntegration\IntegrationSchema;
 use App\Services\AgentIntegration\ManagementSchema;
+use App\Services\Billing\Core\GatewayReceiptReviewSchema;
 use App\Services\Content\ArticleSeoSchema;
+use App\Services\Logic\FinancePurchaseSchema;
 use App\Services\Permissions\RuleNormalization;
 use App\Services\Settings\ConfigurationNormalization;
 use App\Services\System\RuntimeStatusMenu;
@@ -20,7 +22,7 @@ use Throwable;
 
 final class BusinessDatabaseUpgrade
 {
-    public const VERSION = 'removed-driver-retirement-20261218';
+    public const VERSION = 'finance-host-purchases-20261230';
     private const HISTORY = 'database_upgrade_history';
 
     public function preview(): array
@@ -29,13 +31,17 @@ final class BusinessDatabaseUpgrade
         return $preview + ['completed' => !$preview['missing_legacy_tables'] && $this->completed()];
     }
 
-    public function apply(string $backupRoot, bool $writersPaused = false, ?string $mysqlBinary = null, ?string $dumpBinary = null): array
-    {
+    public function apply(
+        string $backupRoot,
+        bool $writersPaused = false,
+        ?string $mysqlBinary = null,
+        ?string $dumpBinary = null,
+        bool $backupIfCurrent = false,
+    ): array {
         $this->requirePausedWriters($writersPaused);
-        return $this->exclusive(function () use ($backupRoot, $mysqlBinary, $dumpBinary): array {
+        return $this->exclusive(function () use ($backupRoot, $mysqlBinary, $dumpBinary, $backupIfCurrent): array {
             if ($this->preview()['completed']) {
-                app(DatabaseUpgradeCheck::class)->verifySchema();
-                return ['status' => 'already_current', 'version' => self::VERSION];
+                return $this->alreadyCurrent($backupRoot, $mysqlBinary, $dumpBinary, $backupIfCurrent);
             }
             $wasDown = app()->isDownForMaintenance();
             $changed = false;
@@ -67,6 +73,8 @@ final class BusinessDatabaseUpgrade
                 $run('credit_structure', $schema->credit(...));
                 $run('invoice_refund_requests', InvoiceRefundRequestSchema::ensure(...));
                 $run('invoice_wallet_requests', InvoiceRefundRequestSchema::ensureWallet(...));
+                $run('gateway_receipt_reviews', GatewayReceiptReviewSchema::ensure(...));
+                $run('finance_host_purchases', FinancePurchaseSchema::ensure(...));
                 $run('business_constraints', $schema->lookups(...));
                 $run('catalog_publications', app(\App\Services\Catalog\CatalogPublicationSchema::class)->ensure(...));
                 $run('alternative_logins', app(\App\Services\Security\AlternativeLoginSchema::class)->ensure(...));
@@ -114,9 +122,23 @@ final class BusinessDatabaseUpgrade
                 }
                 $state = $changed ? 'Maintenance remains active.' : 'No database upgrade writes were made.';
                 $backup = $snapshot === null ? '' : ' Backup manifest: '.$snapshot['manifest'];
-                throw new RuntimeException("Database upgrade failed at $phase ($state)$backup Error type: ".$error::class, 0, $error);
+                // The original cause is what the operator needs; the exception chain keeps it too.
+                throw new DatabaseUpgradeFailed("Database upgrade failed at $phase ($state)$backup Cause: ".DatabaseUpgradeFailed::describe($error),
+                    $phase, $changed, $snapshot['manifest'] ?? null, $error);
             }
         });
+    }
+
+    /** A finished site needs no second conversion, but a combined overlay still wants a recovery point. */
+    private function alreadyCurrent(string $backupRoot, ?string $mysqlBinary, ?string $dumpBinary, bool $backupIfCurrent): array
+    {
+        app(DatabaseUpgradeCheck::class)->verifySchema();
+        $result = ['status' => 'already_current', 'version' => self::VERSION];
+        if ($backupIfCurrent) {
+            $result['backup_manifest'] = app(UpgradeSnapshot::class)->create($backupRoot, $mysqlBinary, $dumpBinary)['manifest'];
+        }
+
+        return $result;
     }
 
     public function restore(string $manifestPath, bool $writersPaused = false, ?string $mysqlBinary = null): array
@@ -127,7 +149,8 @@ final class BusinessDatabaseUpgrade
             try {
                 app(UpgradeSnapshot::class)->restore($manifestPath, $mysqlBinary);
             } catch (Throwable $error) {
-                throw new RuntimeException('Database recovery failed; maintenance remains active. Backup manifest: '.$manifestPath.' Error type: '.$error::class, 0, $error);
+                throw new RuntimeException('Database recovery failed; maintenance remains active. Backup manifest: '.$manifestPath
+                    .' Cause: '.DatabaseUpgradeFailed::describe($error), 0, $error);
             } finally {
                 DB::purge();
                 app(SiteDataCache::class)->clear();

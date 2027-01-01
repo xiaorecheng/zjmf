@@ -28,11 +28,11 @@ final class CheckoutCompletion
         $deferred = [];
         if ($total != 0) {
             $this->attempt(function () use ($order, $items, $homeSmsFormat, &$deferred): void {
-                $this->notify($order['hosts'], $items, $homeSmsFormat, $deferred);
+                $this->notify($order['hosts'], (int) $order['invoice_id'], $items, $homeSmsFormat, $deferred);
             });
         }
 
-        $this->provision($order['create_after_order'], $deferred, (int) $order['order_id']);
+        $this->provision($order['create_after_order'], $deferred);
 
         if ($total == 0) {
             $invoiceId = $order['invoice_id'];
@@ -48,14 +48,14 @@ final class CheckoutCompletion
         }
     }
 
-    private function notify(array $hosts, array $items, bool $homeSmsFormat, array &$deferred): void
+    private function notify(array $hosts, int $invoiceId, array $items, bool $homeSmsFormat, array &$deferred): void
     {
         $useMailQueue = (bool) configuration('shd_allow_email_send_queue');
         foreach ($hosts as $host) {
             if ($host['billingcycle'] === 'free') {
                 continue;
             }
-            $message = ['relid' => $host['hid'], 'type' => 'invoice', 'sync' => true, 'ip' => get_client_ip6()];
+            $message = ['relid' => $host['hid'], 'invoice_id' => $invoiceId, 'type' => 'invoice', 'sync' => true, 'ip' => get_client_ip6()];
             $adminMessage = $message + ['name' => '【管理员】新订单通知', 'admin' => true];
             $this->dispatchNotification(SendMailJob::class, $useMailQueue, 'async', $adminMessage, $deferred);
             foreach (getReceiveAdmin() as $admin) {
@@ -105,17 +105,15 @@ final class CheckoutCompletion
             : (str_starts_with($code, '+') ? substr($code, 1) : $code).'-'.$number;
     }
 
-    private function provision(array $hosts, array &$deferred, int $orderId = 0): void
+    public function provision(array $hosts, array &$deferred): void
     {
         if (!$hosts) {
             return;
         }
         $useQueue = (bool) configuration('shd_allow_auto_create_queue');
-        foreach ($hosts as $hostId) {
-            $this->attempt(function () use ($hostId, $orderId, $useQueue, &$deferred): void {
-                $ip = get_client_ip6();
-                $creation = app(CheckoutHostCreation::class);
-                $data = $orderId > 0 ? $creation->prepare($hostId, $orderId, $ip) : ['hid' => $hostId, 'ip' => $ip];
+        foreach ($hosts as $entry) {
+            $this->attempt(function () use ($entry, $useQueue, &$deferred): void {
+                $data = is_array($entry) ? $entry : ['hid' => $entry, 'ip' => get_client_ip6()];
                 if (!$useQueue) {
                     $deferred[] = ['url' => 'async_create', 'data' => $data];
                     return;
@@ -123,7 +121,7 @@ final class CheckoutCompletion
                 try {
                     AutoCreate::push($data);
                 } catch (Throwable $error) {
-                    $creation->dispatchFailed($data, '开通任务入队失败，可从后台任务队列重发');
+                    app(CheckoutHostCreation::class)->dispatchFailed($data, '开通任务入队失败，可从后台任务队列重发');
                     throw $error;
                 }
             });

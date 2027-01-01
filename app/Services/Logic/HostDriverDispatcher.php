@@ -105,7 +105,7 @@ final class HostDriverDispatcher
     {
         if ($action === 'create') {
             if ($host['api_type'] === ProductEditSupplier::ZJMF_API) {
-                return app(ZjmfHostProvisioning::class)->create($host, $options['downstream'], $options['remember']);
+                return app(ZjmfHostProvisioning::class)->create($host, $options['downstream'], $options['remember'], $options['finance_retry'] ?? false);
             }
             if (!function_exists('resourceHostCreate') || !HostUpstreamBinding::resourceMatchesProduct($host)) {
                 return ['status' => 400, 'msg' => '资源池接口不可用'];
@@ -164,6 +164,8 @@ final class HostDriverDispatcher
             if ($port > 0 && $port <= 65535) {
                 $options['port'] = $port;
             }
+        } elseif ($action === 'vnc') {
+            $options = ['more' => 1];
         } elseif ($action === 'suspend') {
             $options = ['reason' => $options['reason']];
         } elseif ($action === 'rescueSystem') {

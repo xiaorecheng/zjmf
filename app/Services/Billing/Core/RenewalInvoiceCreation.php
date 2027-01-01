@@ -2,9 +2,11 @@
 
 namespace App\Services\Billing\Core;
 
+use App\Services\Logic\InvoiceContext;
 use App\Services\Logic\InvoiceBalance;
 use App\Services\Logic\InvoiceClosureGuard;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Database\Query\JoinClause;
 use Illuminate\Support\Facades\DB;
 
 final class RenewalInvoiceCreation
@@ -53,8 +55,8 @@ final class RenewalInvoiceCreation
 					return ["status" => 400, "msg" => lang("ID_ERROR")];
 				}
 				$nextTime = (int) $host["nextduedate"];
-				if ($is_cron && ($nextTime <= 0 || !in_array($host["domainstatus"], ["Active", "Suspended"], true)
-					|| ($expectedDue !== null && $nextTime !== $expectedDue))) {
+				if (!in_array($host["domainstatus"], ["Active", "Suspended"], true)
+					|| ($is_cron && ($nextTime <= 0 || ($expectedDue !== null && $nextTime !== $expectedDue)))) {
 					return ["status" => 400, "msg" => "产品状态或到期时间已变化"];
 				}
 				$billingcycle = $host["billingcycle"];
@@ -164,7 +166,7 @@ final class RenewalInvoiceCreation
 		$host = $result["host"];
 		$description = "生成续费账单- Invoice ID:{$invoiceId} 金额:" . $host["amount"] . "成功";
 		if (!$deferEmail) {
-			app(\App\Services\Logic\Email::class)->sendEmailBase($hostid, "产品到期续费提示(第一次)", "invoice", true);
+			app(\App\Services\Logic\Email::class)->sendEmailBase($hostid, "产品到期续费提示(第一次)", "invoice", true, invoiceId: (int) $invoiceId);
 		}
 		$messageTypes = array_column(config("message_template_type"), "id", "name");
 		$sms = app(\App\Services\Logic\Sms::class);
@@ -191,12 +193,13 @@ final class RenewalInvoiceCreation
 
 	public static function paidForTerm(int $hostId, int $due): bool
 	{
-		// A batch invoice has one header date, but each host has its own expiry snapshot.
-		return self::renewalLines()->where("ii.rel_id", $hostId)->where("i.status", "Paid")
+		// A batch header belongs to the last host. Only legacy lines without a snapshot need it.
+		return self::renewalLines()->leftJoin("renew_cycle as rc", function (JoinClause $join) {
+			$join->on("rc.relid", "=", "ii.id")->where("rc.delete_time", 0)->where("rc.expire_time", ">", 0);
+		})->where("ii.rel_id", $hostId)->where("i.status", "Paid")
 			->where(function (Builder $query) use ($due) {
-				$query->where("i.due_time", $due)->orWhereExists(function (Builder $cycle) use ($due) {
-					$cycle->selectRaw("1")->from("renew_cycle as rc")->whereColumn("rc.relid", "ii.id")
-						->where("rc.expire_time", $due)->where("rc.delete_time", 0)->where("rc.status", "Pending");
+				$query->where("rc.expire_time", $due)->orWhere(function (Builder $legacy) use ($due) {
+					$legacy->whereNull("rc.relid")->where("i.due_time", $due);
 				});
 			})->exists();
 	}

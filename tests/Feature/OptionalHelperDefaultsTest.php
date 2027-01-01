@@ -24,7 +24,9 @@ final class OptionalHelperDefaultsTest extends TestCase
     {
         parent::setUp();
         $this->createProductEditTables(['configuration', 'user', 'clients', 'certifi_person', 'sms_country']);
-        DB::connection()->getPdo()->sqliteCreateFunction('concat', static fn (...$parts) => implode('', $parts));
+        if (DB::connection()->getDriverName() === 'sqlite') {
+            DB::connection()->getPdo()->sqliteCreateFunction('concat', static fn (...$parts) => implode('', $parts));
+        }
         DB::table('configuration')->insert([
             ['setting' => 'cookie_clientarea_nmae', 'value' => 'optional-helper-client'],
             ['setting' => 'language', 'value' => 'chinese'],
@@ -33,6 +35,26 @@ final class OptionalHelperDefaultsTest extends TestCase
         DB::table('user')->insert(['id' => 1, 'user_status' => 1]);
         DB::table('clients')->insert(['id' => 7, 'status' => 1]);
         $this->withoutExceptionHandling();
+    }
+
+    public static function registrationModes(): array
+    {
+        return [[1, 0, 0], [0, 1, 0], [0, 0, 0], [1, 1, 1]];
+    }
+
+    #[DataProvider('registrationModes')]
+    public function test_openapi_registration_uses_enabled_phone_mode(int $email, int $phone, int $global): void
+    {
+        $this->createProductEditTables(['customfields']);
+        foreach (['allow_register_email' => $email, 'allow_register_phone' => $phone,
+            'allow_login_register' => 1, 'shd_allow_sms_send_global' => $global] as $key => $value) {
+            updateConfiguration($key, (string) $value);
+        }
+        DB::table('sms_country')->insert(['phone_code' => 81, 'name_zh' => '日本']);
+        $data = $this->getJson('/openapi/register')->assertOk()->assertJsonPath('status', 200)->json('data');
+        $this->assertSame((bool) $email, isset($data['register_email']));
+        $this->assertSame((bool) $phone, isset($data['register_phone']));
+        $this->assertSame($phone ? ($global ? '+81' : '+86') : null, $data['sms_country'][0]['phone_code'] ?? null);
     }
 
     public static function validationMessages(): array
@@ -84,14 +106,19 @@ final class OptionalHelperDefaultsTest extends TestCase
 
     public function test_system_info_omits_authorization_fields(): void
     {
-        DB::connection()->getPdo()->sqliteCreateFunction('VERSION', static fn () => '5.7.43-log', 0);
+        if (DB::connection()->getDriverName() === 'sqlite') {
+            DB::connection()->getPdo()->sqliteCreateFunction('VERSION', static fn () => '5.7.43-log', 0);
+            $version = '5.7.43';
+        } else {
+            $version = str_replace('-log', '', DB::selectOne('SELECT VERSION() AS version')->version);
+        }
         $this->app->instance(SystemController::class, $this->controller(SystemController::class));
         $server = $_SERVER;
         $_SERVER['SERVER_NAME'] = 'localhost';
         $_SERVER['SERVER_PORT'] = '80';
         try {
             $response = $this->withSession(['ADMIN_ID' => 1])->getJson('/admin/system/info')->assertOk()
-                ->assertJsonPath('status', 200)->assertJsonPath('data.mysql_version', '5.7.43');
+                ->assertJsonPath('status', 200)->assertJsonPath('data.mysql_version', $version);
             // The admin page no longer renders authorization state, so the payload must not
             // carry the fields the page used to read.
             foreach (['auth_status', 'auth_suspend_reason', 'auth_app', 'auth_due_time', 'service_due_time', 'system_license'] as $field) {

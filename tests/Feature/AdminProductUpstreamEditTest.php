@@ -440,6 +440,74 @@ class AdminProductUpstreamEditTest extends TestCase
         ];
     }
 
+    public static function customPrices(): array
+    {
+        return [
+            'loss including converted options' => ['USD', '78', 7, true],
+            'equal cost, other currency ignored' => ['USD', '84', 7, false],
+            'no loss despite additional quote' => ['USD', '85', 7, false],
+            'local quote does not use foreign rate' => ['CNY', '93', 7, false],
+            'local quote includes its own option' => ['CNY', '92.99', 7, true],
+        ];
+    }
+
+    #[DataProvider('customPrices')]
+    public function test_custom_price_compares_only_one_currency_including_options(string $currency, string $price, int $rate, bool $loss): void
+    {
+        $this->seedUpstreamProduct(0);
+        $detail = $this->supplierProduct(false);
+        $detail['product_pricings'][0]['monthly'] = 10;
+        $detail['config_groups'][0]['options'][0]['sub'][0]['pricings'][0]['monthly'] = 2;
+        DB::table('products')->where('id', 4)->update(['pay_type' => $detail['pay_type'], 'qty' => 9]);
+        DB::table('pricing')->where('relid', 4)->where('currency', 1)->update(['monthly' => $price, 'quarterly' => 300]);
+        $product = (array) DB::table('products')->find(4);
+        $result = (new Product())->customUpdateProduct($detail, $product, $rate, $currency);
+        $this->assertSame(200, $result['status']);
+        $this->assertDatabaseHas('products', ['id' => 4, 'qty' => $loss ? 0 : 9]);
+        $this->assertSame($loss ? 1 : 0, DB::table('info_notice')->where('relid', 4)->count());
+    }
+
+    public static function alternativePrices(): array
+    {
+        return [
+            'other alternative cannot mask loss' => [72, false, 0],
+            'base margin covers most expensive alternative' => [82, false, 9],
+            'hidden alternative cannot be purchased' => [72, true, 9],
+            'disabled month does not clear quarterly stock' => [-1, false, 9],
+            'missing local price is a free choice' => [82, false, 0, true],
+        ];
+    }
+
+    #[DataProvider('alternativePrices')]
+    public function test_custom_price_checks_each_visible_choice_with_its_base(int $base, bool $hidden, int $stock, bool $missing = false): void
+    {
+        $this->seedUpstreamProduct(0);
+        $detail = $this->supplierProduct(false);
+        $option = &$detail['config_groups'][0]['options'][0];
+        $option['sub'] = [];
+        DB::table('products')->where('id', 4)->update(['pay_type' => $detail['pay_type'], 'qty' => 9]);
+        DB::table('pricing')->where('relid', 4)->where('currency', 1)->update(['monthly' => $base, 'quarterly' => 216]);
+        DB::table('product_config_groups')->insert(['id' => 11, 'name' => 'Storage']);
+        DB::table('product_config_links')->insert(['pid' => 4, 'gid' => 11]);
+        DB::table('product_config_options')->insert(['id' => 12, 'gid' => 11, 'option_type' => 1, 'upstream_id' => 15]);
+        foreach ([[16, 10, 30], [17, 20, 10]] as [$id, $cost, $price]) {
+            $option['sub'][] = ['id' => $id, 'pricings' => [$this->productPricePayload(['code' => 'CNY', 'monthly' => $cost])]];
+            DB::table('product_config_options_sub')->insert([
+                'id' => $id + 100, 'config_id' => 12, 'upstream_id' => $id, 'hidden' => $hidden && $id === 17,
+            ]);
+            if ($missing && $id === 17) {
+                continue;
+            }
+            DB::table('pricing')->insert($this->productPricePayload([
+                'type' => 'configoptions', 'relid' => $id + 100, 'currency' => 1, 'monthly' => $price,
+            ]));
+        }
+        $result = (new Product())->customUpdateProduct($detail, (array) DB::table('products')->find(4), 1, 'CNY');
+        $this->assertSame(200, $result['status']);
+        $this->assertDatabaseHas('products', ['id' => 4, 'qty' => $stock]);
+        $this->assertSame($stock === 0 ? 1 : 0, DB::table('info_notice')->where('relid', 4)->count());
+    }
+
     public static function malformedDetails(): array
     {
         return [

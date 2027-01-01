@@ -2,7 +2,11 @@
 
 namespace App\Services\Logic;
 
+use App\Services\Pricing\CustomOptionMargins;
+use App\Services\Pricing\PriceDecimal;
 use App\Support\ThinkDbBridge as Db;
+use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Facades\DB as Database;
 
 final class UpstreamProductPricing
 {
@@ -86,6 +90,56 @@ final class UpstreamProductPricing
         }
 
         return $priceInput;
+    }
+
+    public static function localOptionPrices(int $pid, int $currency): array
+    {
+        // A visible choice without a price row is offered at zero by checkout.
+        return Database::table('product_config_links as link')
+            ->join('product_config_options as opt', 'opt.gid', '=', 'link.gid')
+            ->join('product_config_options_sub as sub', 'sub.config_id', '=', 'opt.id')
+            ->leftJoin('pricing as price', static function (JoinClause $join) use ($currency) {
+                $join->on('price.relid', '=', 'sub.id')->where('price.type', 'configoptions')->where('price.currency', $currency);
+            })
+            ->where('link.pid', $pid)
+            ->get(['price.*', 'sub.upstream_id as sub_id', 'sub.hidden as sub_hidden',
+                'opt.upstream_id as option_id', 'opt.option_type', 'opt.hidden as option_hidden',
+                'opt.qty_minimum as min_quantity', 'opt.qty_maximum as max_quantity', 'sub.qty_minimum', 'sub.qty_maximum'])
+            ->map(static fn ($row) => (array) $row)->all();
+    }
+
+    /** Round the converted supplier total once, after choosing a purchasable configuration. */
+    public static function customMargins(array $base, array $localRows, array $detail, string $source, string $local, int|float|string $rate): array
+    {
+        $prices = array_column($detail['product_pricings'], null, 'code');
+        $product = $prices ? self::fallbackPrice($prices, $source, $local) : [];
+        $source = $product['code'] ?? $source;
+        $factor = $source === $local ? '1' : PriceDecimal::normalize($rate);
+        $options = new CustomOptionMargins($localRows, $detail, $source, $factor);
+        $margins = [];
+        foreach (config('price_type') as $cycle => $fields) {
+            [$price, $cost] = $options->minimum($cycle, $fields);
+            $sale = bcadd(self::cycleTotal([$base], $fields), $price, 6);
+            $cost = bcadd(self::cycleTotal([$product], $fields), $cost, 6);
+            $margins[$cycle] = bcsub($sale, bcround(bcmul($cost, $factor, 8), 2), 2);
+        }
+
+        return $margins;
+    }
+
+    private static function cycleTotal(array $rows, array $fields): string
+    {
+        $sum = '0';
+        foreach ($rows as $row) {
+            foreach ($fields as $field) {
+                $amount = PriceDecimal::normalize($row[$field] ?? 0);
+                if (bccomp($amount, '0', 6) > 0) {
+                    $sum = bcadd($sum, $amount, 6);
+                }
+            }
+        }
+
+        return $sum;
     }
 
     private static function defaultCurrency(array $currencies): array

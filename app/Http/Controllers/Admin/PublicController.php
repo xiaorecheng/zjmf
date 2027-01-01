@@ -86,11 +86,10 @@ class PublicController extends BaseController
 			$v["data"] = json_encode($data_v);
 			$v["url"] = $url . $v["url"];
 			$ch = curl_init();
-			$ssl = substr($url, 0, 8) == "https://" ? true : false;
+			$ssl = stripos($url, "https://") === 0;
 			curl_setopt($ch, CURLOPT_URL, $v["url"]);
 			if ($ssl) {
-				curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 0);
-				curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 1);
+				\App\Services\Http\OutboundTls::configureAsync($ch);
 			}
 			curl_setopt($ch, CURLOPT_USERAGENT, $_SERVER["HTTP_USER_AGENT"] ?? "ZJMF Async Worker");
 			curl_setopt($ch, CURLOPT_HEADER, 0);
@@ -498,7 +497,7 @@ class PublicController extends BaseController
 			$after = array_slice($data, $batch_num);
 			$data = $get[0]["data"];
 			$email_logic = new \app\common\logic\Email();
-			$email_logic->sendEmailBase($data["relid"], $data["name"], $data["type"] ?? "product", $data["sync"] ?? false, $data["admin"] ?? false, $data["cc"] ?? "", $data["bcc"] ?? "", $data["message"] ?? "", $data["attachments"] ?? "", $data["adminid"] ?? "", $data["ip"] ?? "");
+			$email_logic->sendEmailBase($data["relid"], $data["name"], $data["type"] ?? "product", $data["sync"] ?? false, $data["admin"] ?? false, $data["cc"] ?? "", $data["bcc"] ?? "", $data["message"] ?? "", $data["attachments"] ?? "", $data["adminid"] ?? "", $data["ip"] ?? "", (int) ($data["invoice_id"] ?? 0));
 			if ($after) {
 				asyncCurlMulti($after);
 			}

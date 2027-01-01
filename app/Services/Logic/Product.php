@@ -2,6 +2,7 @@
 
 namespace App\Services\Logic;
 
+use App\Models\Product as ProductModel;
 use App\Support\ThinkDbBridge;
 use App\Services\Products\Catalogue;
 use Illuminate\Support\Facades\Log;
@@ -225,7 +226,7 @@ class Product
 						if ($product["upstream_price_type"] === "percent") {
 							$result = $this->baseUpdateProduct($detail, $product, $rate, true, $currency);
 						} else {
-							$result = $this->customUpdateProduct($detail, $product, $rate);
+							$result = $this->customUpdateProduct($detail, $product, $rate, $currency);
 							if ($result["status"] === 200) {
 								ThinkDbBridge::name("products")->where("id", $id)->update($stock + [
 									"upstream_version" => $detail["location_version"],
@@ -361,28 +362,12 @@ class Product
 			$advanced = $upstream_product["advanced"] ?? [];
 			foreach ($advanced as $m) {
 				if ($m["type"] == "condition") {
-					$advanced_sub_id = $m["sub_id"];
-					$new_advanced_data = [];
-					foreach ($advanced_sub_id as $nn => $mm) {
-						$advanced_sub = $importedSubs[$nn];
-						$new_advanced_sub_id = $advanced_sub["id"];
-						$config_id_condition = $advanced_sub["config_id"];
-						$new_advanced_data[$new_advanced_sub_id] = $mm;
-					}
-					$new_advanced = ["config_id" => intval($config_id_condition), "sub_id" => json_encode($new_advanced_data), "relation" => $m["relation"], "type" => $m["type"], "relation_id" => 0, "upstream_id" => $m["id"]];
+					$new_advanced = UpstreamProductConfiguration::mappedRule($m, $importedSubs, 0);
 					$condition_id = \App\Support\ThinkDbBridge::name("product_config_options_links")->insertGetId($new_advanced);
 					foreach ($advanced as $m3) {
 						if ($m3["type"] == "result") {
 							if ($m3["relation_id"] == $m["id"]) {
-								$advanced_sub_id_result = $m3["sub_id"];
-								$new_advanced_data_result = [];
-								foreach ($advanced_sub_id_result as $n4 => $m4) {
-									$new_advanced_sub_result = $importedSubs[$n4];
-									$new_advanced_sub_id_result = $new_advanced_sub_result["id"];
-									$config_id_result = $new_advanced_sub_result["config_id"];
-									$new_advanced_data_result[$new_advanced_sub_id_result] = $m4;
-								}
-								$result_advanced = ["config_id" => intval($config_id_result), "sub_id" => json_encode($new_advanced_data_result), "relation" => $m3["relation"], "type" => $m3["type"], "relation_id" => $condition_id, "upstream_id" => $m3["id"]];
+								$result_advanced = UpstreamProductConfiguration::mappedRule($m3, $importedSubs, $condition_id);
 								\App\Support\ThinkDbBridge::name("product_config_options_links")->insertGetId($result_advanced);
 							}
 						}
@@ -402,104 +387,34 @@ class Product
 		}
 		return ["status" => 200, "msg" => "同步数据成功"];
 	}
-	public function customUpdateProduct($upstream_product, $product, $rate = 1)
+	public function customUpdateProduct($upstream_product, $product, $rate = 1, string $upstreamCurrency = "")
 	{
 		$pid = $product["id"];
 		$group = \App\Support\ThinkDbBridge::name("product_groups")->where("id", $product["gid"])->find();
-		$product_pricings = \App\Support\ThinkDbBridge::name("pricing")->alias("a")->field("a.*,b.pay_type")->leftJoin("products b", "a.relid = b.id")->where("a.type", "product")->where("b.id", $pid)->select()->toArray();
-		$configoptions_pricings = \App\Support\ThinkDbBridge::name("pricing")->alias("a")->field("a.*,f.type")->leftJoin("product_config_options_sub b", "a.relid = b.id")->leftJoin("product_config_options c", "b.config_id = c.id")->leftJoin("product_config_links d", "c.gid = d.gid")->leftJoin("product_config_groups e", "d.gid = e.id")->leftJoin("products f", "d.pid = f.id")->where("a.type", "configoptions")->where("f.id", $pid)->select()->toArray();
+		$product_pricings = ThinkDbBridge::name("pricing")->where("type", "product")->where("relid", $pid)->select()->toArray();
 		$currencies = \App\Support\ThinkDbBridge::name("currencies")->field("id,code")->where("default", 1)->select()->toArray();
-		$price_type = config("price_type");
-		$origin_price_cost = [];
-		foreach ($price_type as $kkk => $vvv) {
-			$currency_cost = [];
-			foreach ($currencies as $currency) {
-				$cost = 0;
-				foreach ($product_pricings as $k => $v) {
-					if ($currency["id"] == $v["currency"]) {
-						$x1 = $v[$vvv[0]] < 0 ? 0 : $v[$vvv[0]];
-						$y1 = $v[$vvv[1]] < 0 ? 0 : $v[$vvv[1]];
-						$cost += floatval($x1) + floatval($y1);
-						foreach ($configoptions_pricings as $kk => $vv) {
-							if ($v["currency"] == $vv["currency"]) {
-								$cost += $vv[$vvv[0]] + $vv[$vvv[1]];
-							}
-						}
-					}
-				}
-				$currency_cost[$currency["code"]] = $cost;
-			}
-			$origin_price_cost[$kkk] = $currency_cost;
+		$pay = json_decode($product["pay_type"], true);
+		if (!is_array($pay) || !is_string($pay["pay_type"] ?? null)) {
+			return ["status" => 400, "msg" => "本地商品计费方式无效"];
 		}
-		$upstream_product_pricings = $upstream_product["product_pricings"];
-		$upstream_config_groups = $upstream_product["config_groups"];
-		$upstream_price_cost = [];
-		foreach ($price_type as $jjj => $hhh) {
-			$upstream_currency_cost = [];
-			foreach ($currencies as $currency) {
-				$upstream_cost = 0;
-				foreach ($upstream_product_pricings as $j => $h) {
-					if ($currency["code"] == $h["code"]) {
-						$x = $h[$hhh[0]] < 0 ? 0 : $h[$hhh[0]];
-						$y = $h[$hhh[1]] < 0 ? 0 : $h[$hhh[1]];
-						$upstream_cost += floatval($x) + floatval($y);
-						foreach ($upstream_config_groups as $jj => $hh) {
-							$options = $hh["options"];
-							foreach ($options as $j4 => $h4) {
-								$subs = $h4["sub"];
-								foreach ($subs as $j5 => $h5) {
-									$pricings = $h5["pricings"];
-									foreach ($pricings as $j6 => $h6) {
-										if ($h["code"] == $h6["code"]) {
-											$upstream_cost += $h6[$hhh[0]] + $h6[$hhh[1]];
-										}
-									}
-								}
-							}
-						}
-					} else {
-						$x = $h[$hhh[0]] < 0 ? 0 : $h[$hhh[0]] * $rate;
-						$y = $h[$hhh[1]] < 0 ? 0 : $h[$hhh[1]] * $rate;
-						$upstream_cost += floatval($x) + floatval($y);
-						foreach ($upstream_config_groups as $jj => $hh) {
-							$options = $hh["options"];
-							foreach ($options as $j4 => $h4) {
-								$subs = $h4["sub"];
-								foreach ($subs as $j5 => $h5) {
-									$pricings = $h5["pricings"];
-									foreach ($pricings as $j6 => $h6) {
-										if ($h["code"] == $h6["code"]) {
-											$upstream_cost += $h6[$hhh[0]] + $h6[$hhh[1]];
-										} else {
-											$upstream_cost += ($h6[$hhh[0]] + $h6[$hhh[1]]) * $rate;
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-				$upstream_currency_cost[$currency["code"]] = $upstream_cost;
-			}
-			$upstream_price_cost[$jjj] = $upstream_currency_cost;
-		}
+		$basePrices = array_column($product_pricings, null, "currency");
 		$bilingcycle = config("billing_cycle");
 		$dec = [];
-		$pay_type = json_decode($product["pay_type"], true);
-		$origin_price_cost_filter = [];
-		if ($pay_type["pay_type"] == "onetime") {
-			$origin_price_cost_filter["onetime"] = $origin_price_cost["onetime"];
-		} elseif ($pay_type["pay_type"] == "recurring") {
-			unset($origin_price_cost["onetime"]);
-			unset($origin_price_cost["ontrial"]);
-			$origin_price_cost_filter = $origin_price_cost;
-		}
-		if (!empty($pay_type["pay_ontrial_status"])) {
-			$origin_price_cost_filter["ontrial"] = $origin_price_cost["ontrial"];
-		}
-		foreach ($origin_price_cost_filter as $u => $w) {
-			foreach ($currencies as $currency) {
-				if ($w[$currency["code"]] < $upstream_price_cost[$u][$currency["code"]]) {
+		foreach ($currencies as $currency) {
+			$base = $basePrices[$currency["id"]] ?? [];
+			if (!$base && $pay["pay_type"] !== "free") {
+				return ["status" => 400, "msg" => "本地商品缺少默认币种报价"];
+			}
+			$local = UpstreamProductPricing::localOptionPrices($pid, $currency["id"]);
+			try {
+				$margins = UpstreamProductPricing::customMargins($base, $local, $upstream_product, $upstreamCurrency, $currency["code"], $rate);
+			} catch (\DomainException $e) {
+				return ["status" => 400, "msg" => "无法核对配置项成本：" . $e->getMessage()];
+			}
+			foreach ($margins as $u => $margin) {
+				// A disabled cycle (-1) is not a zero-priced offer and must not clear stock for other cycles.
+				if (ProductModel::isPurchaseCycleAvailable($pay, $base, $u)
+					&& bccomp($margin, "0", 2) < 0) {
 					$info = "系统检测到产品组'{$group["name"]}'中产品'{$product["name"]}'在货币为{$currency["code"]},周期为{$bilingcycle[$u]}时, 销售价低于成本价,已开启此产品库存控制,请尽快同步更新!";
 					$dec[] = $info;
 				}
@@ -507,7 +422,7 @@ class Product
 		}
 		if (!empty($dec)) {
 			\App\Support\ThinkDbBridge::name("products")->where("id", $pid)->update(["stock_control" => 1, "qty" => 0]);
-			$info = implode("\n", $dec) ?? "";
+			$info = implode("\n", $dec);
 			$exist = \App\Support\ThinkDbBridge::name("info_notice")->where("relid", $pid)->where("type", "product")->where("admin", 1)->find();
 			if ($exist) {
 				\App\Support\ThinkDbBridge::name("info_notice")->where("relid", $pid)->where("type", "product")->where("admin", 1)->update(["info" => $info, "update_time" => time()]);

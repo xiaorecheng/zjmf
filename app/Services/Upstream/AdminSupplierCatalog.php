@@ -79,7 +79,7 @@ final class AdminSupplierCatalog
 				return is_string($value) ? htmlspecialchars_decode($value, ENT_QUOTES) : $value;
 			}, $v);
 			$v["type_zh"] = config("product_type")[$v["type"]];
-			$paytype = (array) json_decode($v["pay_type"]);
+			$paytype = (array) json_decode((string) $v["pay_type"], true) + ["pay_type" => ""];
 			$pricing = $catalogue["products"][$v["id"]] ?? [];
 			if (!empty($paytype["pay_ontrial_status"])) {
 				if ($pricing["ontrial"] >= 0) {

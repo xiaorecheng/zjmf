@@ -4,6 +4,7 @@ namespace App\Services\Clients\Home;
 
 use App\Services\Captcha\CaptchaManager;
 use App\Services\Security\RegistrationEmailAllowlist;
+use App\Services\Settings\RegistrationFields;
 
 final class ClientRegistration
 {
@@ -16,7 +17,7 @@ final class ClientRegistration
 		}
 		if ($this->request->isPost()) {
 			$validate = new \think\Validate(["phone" => "require|string|length:4,11", "phone_code" => "string", "code" => "require|string", "password" => "require|string|min:6|max:255|confirm:checkPassword", "qq" => "max:20", "username" => "max:20", "companyname" => "max:50", "address1" => "max:100"]);
-			$validate->message(["phone.require" => "手机号不能为空", "phone.length" => "手机长度为4-11位", "password.require" => "密码必填", "password.min" => "密码至少6位", "password.max" => "密码传输内容过长", "password.confirm" => "两次密码不一致", "code.require" => "验证码必填", "qq.max" => "qq不超过20个字符", "username.max" => "用户名不超过20个字符", "companyname.max" => "公司名不超过20个字符", "address1.max" => "地址不超过20个字符"]);
+			$validate->message(["phone.require" => "手机号不能为空", "phone.length" => "手机长度为4-11位", "password.require" => "密码必填", "password.min" => "密码至少6位", "password.max" => "密码传输内容过长", "password.confirm" => "两次密码不一致", "code.require" => "验证码必填", "qq.max" => "qq不超过20个字符", "username.max" => "用户名不超过20个字符", "companyname.max" => "公司名不超过50个字符", "address1.max" => "地址不超过100个字符"]);
 			$data = $this->request->param();
 			$data["checkPassword"] = $data["repassword"] ?? $data["checkPassword"] ?? null;
 			foreach (["phone", "phone_code", "code"] as $field) {
@@ -27,14 +28,8 @@ final class ClientRegistration
 			if (!$validate->check($data)) {
 				return json(["status" => 400, "msg" => $validate->getError()]);
 			}
-			$login_register = configuration("login_register_custom_require") ? json_decode(configuration("login_register_custom_require"), true) : [];
-			if (!empty($login_register[0])) {
-				$allow = config("login_register_custom_require");
-				foreach ($login_register as $v) {
-					if ($v["require"] && empty($data[$v["name"]])) {
-						return json(["status" => 400, "msg" => $allow[$v["name"]] . "必填"]);
-					}
-				}
+			if ($error = RegistrationFields::requiredError($data)) {
+				return json(["status" => 400, "msg" => $error]);
 			}
 			if (isset($data["fields"]) && is_array($data["fields"]) && !empty($data["fields"])) {
 				$fields = $data["fields"];
@@ -107,7 +102,7 @@ final class ClientRegistration
 				$rules["code"] = "require|string";
 			}
 			$validate = new \think\Validate($rules);
-			$validate->message(["email.require" => "邮箱不能为空", "password.require" => "密码必填", "password.min" => "密码至少6位", "password.max" => "密码传输内容过长", "password.confirm" => "两次密码不一致", "code.require" => "验证码必填", "qq.max" => "qq不超过20个字符", "username.max" => "用户名不超过20个字符", "companyname.max" => "公司名不超过20个字符", "address1.max" => "地址不超过20个字符"]);
+			$validate->message(["email.require" => "邮箱不能为空", "password.require" => "密码必填", "password.min" => "密码至少6位", "password.max" => "密码传输内容过长", "password.confirm" => "两次密码不一致", "code.require" => "验证码必填", "qq.max" => "qq不超过20个字符", "username.max" => "用户名不超过20个字符", "companyname.max" => "公司名不超过50个字符", "address1.max" => "地址不超过100个字符"]);
 			$data = $this->request->param();
 			// Without an email code the registration submit is the captcha gate.
 			if (!$requireCode
@@ -121,14 +116,8 @@ final class ClientRegistration
 			if (!$validate->check($data)) {
 				return json(["status" => 400, "msg" => $validate->getError()]);
 			}
-			$login_register = configuration("login_register_custom_require") ? json_decode(configuration("login_register_custom_require"), true) : [];
-			if (!empty($login_register[0])) {
-				$allow = config("login_register_custom_require");
-				foreach ($login_register as $v) {
-					if ($v["require"] && empty($data[$v["name"]])) {
-						return json(["status" => 400, "msg" => $allow[$v["name"]] . "必填"]);
-					}
-				}
+			if ($error = RegistrationFields::requiredError($data)) {
+				return json(["status" => 400, "msg" => $error]);
 			}
 			if (isset($data["fields"]) && is_array($data["fields"]) && !empty($data["fields"])) {
 				$fields = $data["fields"];

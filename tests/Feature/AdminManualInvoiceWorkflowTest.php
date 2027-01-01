@@ -52,6 +52,35 @@ class AdminManualInvoiceWorkflowTest extends TestCase
         Queue::fake();
     }
 
+    public function test_duplicate_creates_one_unpaid_manual_copy_without_payment_or_fulfillment_links(): void
+    {
+        DB::table('invoices')->where('id', 71)->update(['status' => 'Paid', 'payment_status' => 'Paid',
+            'paid_time' => time(), 'invoice_num' => 'original', 'credit' => '3.00', 'type' => 'recharge']);
+        foreach (['recharge', 'renew', 'host'] as $type) {
+            DB::table('invoice_items')->insert(['invoice_id' => 71, 'uid' => 7, 'type' => $type, 'rel_id' => 42,
+                'description' => $type, 'amount' => 5, 'delete_time' => $type === 'host' ? 1 : 0]);
+        }
+        $this->asAdmin(1)->postJson('/admin/invoice/duplicate', ['ids' => [71, 71]])->assertOk()->assertJsonPath('status', 200);
+        $copy = DB::table('invoices')->whereNotIn('id', [71, 81])->sole();
+        $this->assertDatabaseHas('invoices', ['id' => $copy->id, 'status' => 'Unpaid', 'payment_status' => 'Unpaid',
+            'type' => '', 'invoice_num' => '', 'credit' => 0, 'total' => 10, 'paid_time' => 0]);
+        $this->assertSame(['recharge', 'renew'], DB::table('invoice_items')->where('invoice_id', $copy->id)
+            ->where('type', '')->where('rel_id', 0)->orderBy('id')->pluck('description')->all());
+        $this->assertDatabaseHas('invoices', ['id' => 71, 'status' => 'Paid', 'credit' => 3]);
+        $this->assertDatabaseEmpty('accounts');
+        $this->assertDatabaseEmpty('paid_invoice_dispatches');
+        $this->assertTrue(DB::table('activity_log')->where('type_data_id', $copy->id)->where('description', 'like', '%71%')->exists());
+        Queue::assertNothingPushed();
+    }
+
+    public function test_duplicate_rejects_missing_and_out_of_scope_batch_without_partial_writes(): void
+    {
+        foreach ([[81, 71], [81, 99], []] as $ids) {
+            $this->asAdmin(2)->postJson('/admin/invoice/duplicate', compact('ids'))->assertOk()->assertJsonPath('status', 400);
+        }
+        $this->assertDatabaseCount('invoices', 2);
+    }
+
     public function test_mark_paid_batch_and_repeated_request_write_one_receipt_and_debit_selected_balance_once(): void
     {
         $this->asAdmin(1)->postJson('/admin/invoice/paid', ['ids' => [71, 71]])
@@ -383,6 +412,85 @@ class AdminManualInvoiceWorkflowTest extends TestCase
         $this->assertDatabaseCount('credit', 1);
     }
 
+    public function test_overpayment_is_returned_once_and_full_refund_blocks_late_delivery(): void
+    {
+        $this->gatewaySetup();
+        DB::table('invoices')->where('id', 71)->update(['subtotal' => 100, 'total' => 100]);
+        DB::table('invoice_items')->insert(['invoice_id' => 71, 'uid' => 7, 'amount' => 100]);
+        $receipt = $this->receive('120', 'overpayment');
+        $this->assertDatabaseHas('accounts', ['id' => $receipt, 'amount_in' => 120, 'gateway_amount' => 120]);
+        $this->assertDatabaseHas('clients', ['id' => 7, 'credit' => 40]);
+        $this->asAdmin(1)->getJson('/admin/invoice/refund_page?id=71')->assertJsonPath('accounts.0.amount_in', '100.00');
+        $this->getJson('/admin/invoice/summary/71')->assertJsonPath('accounts.0.diff_amount', '100.00')
+            ->assertJsonPath('invoices.surplus', '0.00')->assertJsonCount(1, 'accounts');
+        $this->postJson('/admin/invoice/refund', ['id' => $receipt, 'amount' => '100.01'])->assertJsonPath('status', 400);
+        $request = ['id' => $receipt, 'amount' => 30, 'request_id' => 'overpayment-partial'];
+        foreach ([$request, $request, ['id' => $receipt]] as $input) {
+            $this->postJson('/admin/invoice/refund', $input)->assertJsonPath('status', 200);
+        }
+        $this->postJson('/admin/invoice/refund', ['id' => $receipt, 'amount' => 20])->assertJsonPath('status', 400);
+        $this->assertDatabaseHas('clients', ['id' => 7, 'credit' => 140]);
+        $this->assertSame('0.00', app(\App\Services\Logic\InvoiceBalance::class)->netReceipts(71));
+        $this->assertDatabaseHas('invoices', ['id' => 71, 'status' => 'Refunded']);
+        $this->assertFalse((new \App\Services\Logic\Invoices())->processPaidInvoiceFinal(71));
+    }
+
+    public function test_split_payment_with_wallet_only_reduces_the_overpaid_receipt_and_ambiguous_history_needs_review(): void
+    {
+        $this->gatewaySetup();
+        $first = $this->receive('4', 'first');
+        $second = $this->receive('5', 'second');
+        $this->assertDatabaseHas('invoices', ['id' => 71, 'credit' => 3, 'status' => 'Paid']);
+        $this->assertDatabaseHas('clients', ['id' => 7, 'credit' => 19]);
+        $this->asAdmin(1)->postJson('/admin/invoice/refund', ['id' => $second, 'amount' => '3.01'])->assertJsonPath('status', 400);
+        $this->postJson('/admin/invoice/refund', ['id' => $first, 'amount' => 4])->assertJsonPath('status', 200);
+        DB::table('credit')->where('operation_type', 'overpayment')->update(['notes' => '', 'operation_type' => '', 'invoice_id' => 0]);
+        $this->postJson('/admin/invoice/refund', ['id' => $second])->assertJsonPath('status', 400);
+        $this->assertSame('3.00', app(\App\Services\Logic\InvoiceBalance::class)->netReceipts(71));
+        $this->assertDatabaseHas('clients', ['id' => 7, 'credit' => 23]);
+    }
+
+    public function test_failed_wallet_post_rolls_back_the_gateway_receipt_and_invoice(): void
+    {
+        $this->gatewaySetup();
+        $this->rejectDatabaseWrite('reject_overpayment', 'INSERT', 'credit', 'Credit unavailable', "NEW.operation_type = 'overpayment'");
+        $this->assertFalse((new \App\Http\Controllers\Home\OrderController())->orderPayHandle([
+            'invoice_id' => 71, 'amount_in' => '12', 'trans_id' => 'rollback', 'currency' => 'CNY', 'payment' => 'fixture',
+        ]));
+        $this->assertDatabaseEmpty('accounts');
+        $this->assertDatabaseEmpty('credit');
+        $this->assertDatabaseEmpty('paid_invoice_dispatches');
+        $this->assertDatabaseHas('invoices', ['id' => 71, 'status' => 'Unpaid']);
+        $this->assertDatabaseHas('clients', ['id' => 7, 'credit' => 20]);
+    }
+
+    public function test_legacy_overpayment_with_one_receipt_is_refundable_only_for_the_cash_due(): void
+    {
+        $this->gatewaySetup();
+        DB::table('invoices')->where('id', 71)->update(['total' => 10]);
+        $receipt = $this->receive('12', 'legacy');
+        DB::table('credit')->where('operation_type', 'overpayment')->update(['notes' => '', 'operation_type' => '', 'invoice_id' => 0]);
+        $this->asAdmin(1)->postJson('/admin/invoice/refund', ['id' => $receipt])->assertJsonPath('status', 200);
+        $this->assertDatabaseHas('accounts', ['refund' => $receipt, 'amount_out' => 10]);
+        $this->assertDatabaseHas('clients', ['id' => 7, 'credit' => 32]);
+        $this->assertDatabaseHas('invoices', ['id' => 71, 'status' => 'Refunded']);
+    }
+
+    private function gatewaySetup(): void
+    {
+        (require database_path('migrations/2026_11_28_000011_add_gateway_receipt_currency_to_accounts.php'))->up();
+        (require database_path('migrations/2026_12_13_000001_add_invoice_refund_requests.php'))->up();
+    }
+
+    private function receive(string $amount, string $reference): int
+    {
+        $this->assertTrue((new \App\Http\Controllers\Home\OrderController())->orderPayHandle([
+            'invoice_id' => 71, 'amount_in' => $amount, 'trans_id' => $reference, 'currency' => 'CNY', 'payment' => 'fixture',
+        ]));
+
+        return DB::table('accounts')->where('trans_id', $reference)->value('id');
+    }
+
     private function asAdmin(int $id): self
     {
         return $this->withSession(['ADMIN_ID' => $id, 'AUTH_ROLE_IDS_'.$id => [1]]);
@@ -412,6 +520,32 @@ class AdminManualInvoiceWorkflowTest extends TestCase
         $this->postJson('/admin/invoice/refund', ['id' => 102, 'type' => 'only'])->assertJsonPath('status', 200);
         $this->assertDatabaseHas('invoices', ['id' => 99, 'status' => 'Refunded']);
         $this->assertDatabaseHas('invoices', ['id' => 71, 'status' => 'Refunded']);
+    }
+
+    public function test_refunding_a_combination_preserves_independent_receipts_wallet_credit_and_unpaid_status(): void
+    {
+        DB::table('invoices')->insert([
+            'id' => 99, 'uid' => 7, 'type' => 'combine', 'status' => 'Paid',
+            'payment_status' => 'Paid', 'subtotal' => 30, 'total' => 30,
+        ]);
+        foreach ([72 => ['Paid', 10], 73 => ['Paid', 0], 74 => ['Unpaid', 0]] as $id => [$status, $credit]) {
+            DB::table('invoices')->insert(['id' => $id, 'uid' => 7, 'type' => 'product', 'status' => $status,
+                'credit' => $credit, 'payment_status' => $status, 'subtotal' => 10 + $credit + ($id === 73 ? 20 : 0), 'combined_into' => 99]);
+            DB::table('invoice_items')->insert([
+                'invoice_id' => 99, 'uid' => 7, 'type' => 'combine', 'rel_id' => $id, 'amount' => 10,
+            ]);
+        }
+        DB::table('accounts')->insert([
+            ['id' => 101, 'invoice_id' => 99, 'uid' => 7, 'gateway' => 'fixture', 'amount_in' => 30],
+            ['id' => 102, 'invoice_id' => 73, 'uid' => 7, 'gateway' => 'fixture', 'amount_in' => 20],
+        ]);
+        $this->asAdmin(1)->postJson('/admin/invoice/refund', ['id' => 101, 'type' => 'only'])->assertJsonPath('status', 200);
+        $this->assertDatabaseHas('invoices', ['id' => 99, 'status' => 'Refunded']);
+        $this->assertDatabaseHas('invoices', ['id' => 72, 'status' => 'Paid', 'credit' => 10]);
+        $this->assertDatabaseHas('invoices', ['id' => 73, 'status' => 'Paid']);
+        $this->assertDatabaseHas('invoices', ['id' => 74, 'status' => 'Unpaid']);
+        $this->assertSame('20.00', app(\App\Services\Logic\InvoiceBalance::class)->netReceipts(73));
+        $this->assertEquals(30, DB::table('accounts')->where('refund', 101)->where('delete_time', 1)->sum('amount_out'));
     }
 
     private function payment(string $amount, string $reference): array

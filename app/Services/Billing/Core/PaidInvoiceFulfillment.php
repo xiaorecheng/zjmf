@@ -2,7 +2,10 @@
 
 namespace App\Services\Billing\Core;
 
+use App\Services\Logic\InvoiceContext;
 use App\Services\Logic\Host;
+use App\Services\Logic\CheckoutHostCreation;
+use App\Services\Logic\DcimAddOnPurchase;
 use App\Services\Logic\HostDriverCapabilities;
 use App\Services\Logic\HostDriverDispatcher;
 use App\Services\Logic\HostUpstreamBinding;
@@ -179,14 +182,14 @@ final class PaidInvoiceFulfillment
 
 		$invoiceid = (int) $invoiceData["id"];
 		$steps = $dispatchId === null ? null : new \App\Services\Logic\PaidInvoiceEffects($dispatchId);
-		$this->fulfillStep($steps, 0, "dcim_add_on", function () use ($invoiceid, $steps) {
-			$delivered = $this->context->dcim_callback($invoiceid);
-			if ($steps === null || $delivered || !\Illuminate\Support\Facades\DB::table("dcim_buy_record")->where("invoiceid", $invoiceid)->exists()) {
-				return true;
+		$deliver = fn () => $this->deliverAddOn($invoiceData);
+		if ($steps === null) {
+			if (!$deliver()) {
+				return false;
 			}
-			return !\Illuminate\Support\Facades\DB::table("dcim_buy_record")->where("invoiceid", $invoiceid)
-				->where("delivery_status", "<>", \App\Services\Logic\DcimAddOnDelivery::DELIVERED)->exists();
-		});
+		} else {
+			$this->fulfillStep($steps, 0, "dcim_add_on", $deliver);
+		}
 		\Illuminate\Support\Facades\DB::table("invoices")->where("id", $invoiceid)->update([
 			"invoice_num" => $invoiceData["invoice_num"] ?: $this->context->date("Ymd") . $invoiceData["uid"] . mt_rand(100000, 999999),
 			"is_delete" => 0,
@@ -200,10 +203,19 @@ final class PaidInvoiceFulfillment
 		$rechargeOccurrences = [];
 		$async = [];
 		$tracked = [];
+		$refundedHosts = null;
+		$refundedItems = [];
 		foreach (\Illuminate\Support\Facades\DB::table("invoice_items")->where("invoice_id", $invoiceid)->where("delete_time", 0)->orderBy("id")->get() as $item) {
 			$itemId = (int) $item->id;
 			$uid = (int) $item->uid;
 			$relid = (int) $item->rel_id;
+			if (in_array($item->type, ['host', 'renew'], true)) {
+				$refundedHosts ??= ProductRefundLedger::fullyRefundedHosts((int) $invoiceData['uid'], $invoiceid);
+				if (isset($refundedHosts[$relid])) {
+					$refundedItems[] = $itemId;
+					continue;
+				}
+			}
 			switch ($item->type) {
 				case "host":
 					$this->fulfillHost($itemId, $relid, $email, $invoiceData, $steps, $async, $tracked);
@@ -285,10 +297,19 @@ final class PaidInvoiceFulfillment
 		if ($errors !== []) {
 			throw new \RuntimeException("Invoice {$invoiceid} incomplete: " . implode(", ", $errors));
 		}
-		if ($steps?->hasIncomplete()) {
+		if ($steps?->hasIncomplete($refundedItems)) {
 			throw new \RuntimeException("Invoice {$invoiceid} has unresolved fulfillment items");
 		}
 		return true;
+	}
+
+	private function deliverAddOn(array $invoice): bool
+	{
+		if (!DcimAddOnPurchase::applies($invoice)) {
+			return true;
+		}
+		$this->context->dcim_callback((int) $invoice["id"]);
+		return DcimAddOnPurchase::delivered($invoice);
 	}
 
 	public function fulfillStep(?\App\Services\Logic\PaidInvoiceEffects $steps, int $itemId, string $action, callable $operation, bool $atomic = false): void
@@ -310,6 +331,17 @@ final class PaidInvoiceFulfillment
 			return;
 		}
 		$host = \App\Services\Logic\HostUpstreamBinding::apply($host);
+		// The free line is a delivery link only. It must not reset dates or send another payment receipt.
+		if ($host["billingcycle"] === "free") {
+			if ($host["domainstatus"] === "Pending" && (int) $host["uid"] === (int) $invoice["uid"]
+				&& CheckoutHostCreation::freeHostEligible($relid, (int) $invoice["id"])) {
+				$this->dispatchHostEffect($steps, $itemId, "create", "async_create", [
+					"hid" => $relid, "is_admin" => $this->context->invoices->is_admin,
+					"ip" => $this->context->get_client_ip6(), "free_invoice_id" => (int) $invoice["id"],
+				], $async, $tracked);
+			}
+			return;
+		}
 		$this->fulfillStep($steps, $itemId, "host_dates", function () use ($host, $invoice): void {
 			$payType = json_decode($host["pay_type"] ?? "", true) ?? [];
 			$registeredAt = (int) ($invoice["paid_time"] ?? 0) ?: $this->context->time();
@@ -321,11 +353,14 @@ final class PaidInvoiceFulfillment
 					throw new \DomainException(lang("CYCLE_ERROR"));
 				}
 			}
-			\Illuminate\Support\Facades\DB::table("host")->where("id", $host["id"])->update([
-				"nextduedate" => $nextDue, "nextinvoicedate" => $nextDue, "regdate" => $registeredAt,
-			]);
+			// Renewal may already have advanced either date before this first purchase job ran.
+			\Illuminate\Support\Facades\DB::table("host")->where("id", $host["id"])->where("uid", $invoice["uid"])
+				->where("orderid", $host["orderid"])->where("productid", $host["productid"])->where("billingcycle", $cycle)
+				->where("nextduedate", "<=", $nextDue)
+				->where("nextinvoicedate", "<=", $cycle === "onetime" ? $registeredAt : $nextDue)
+				->update(["nextduedate" => $nextDue, "nextinvoicedate" => $nextDue, "regdate" => $registeredAt]);
 		}, true);
-		$message = ["relid" => $relid, "type" => "invoice", "sync" => true, "ip" => $this->context->get_client_ip6()];
+		$message = ["relid" => $relid, "invoice_id" => (int) $invoice["id"], "type" => "invoice", "sync" => true, "ip" => $this->context->get_client_ip6()];
 		$admin = $message + ["name" => "【管理员】订单支付完成提示", "admin" => true];
 		$this->dispatchHostEffect($steps, $itemId, "mail:default", "async", $admin, $async, $tracked);
 		foreach ($this->context->getReceiveAdmin() as $recipient) {
@@ -346,7 +381,7 @@ final class PaidInvoiceFulfillment
 			], $async, $tracked);
 		}
 		if ($host["domainstatus"] === "Suspended") {
-			$this->fulfillStep($steps, $itemId, "unsuspend", fn () => $this->unsuspendPaidHost($relid));
+			$this->fulfillStep($steps, $itemId, "unsuspend", fn () => RenewalSuspension::resumePayment($relid, (int) $invoice["uid"]));
 		} else {
 			if ($host["domainstatus"] === "Active") {
 				$steps?->resumeConfirmed($itemId, "unsuspend");
@@ -411,23 +446,10 @@ final class PaidInvoiceFulfillment
 			if ($host->domainstatus === "Active") {
 				$steps?->resumeConfirmed($itemId, $action);
 			} else {
-				$this->fulfillStep($steps, $itemId, $action, fn () => $this->unsuspendPaidHost($host->id));
+				$this->fulfillStep($steps, $itemId, $action, fn () => RenewalSuspension::resumePayment(
+					(int) $host->id, (int) $invoice["uid"], (int) $invoice["id"]));
 			}
 		}
-	}
-
-	public function unsuspendPaidHost(int $hostId, $send = 1): bool
-	{
-		$host = app(\App\Services\Logic\Host::class);
-		$host->is_admin = true;
-		$result = $host->unsuspend($hostId, $send);
-		$success = ($result["status"] ?? 0) == 200;
-		$isUpstream = (new \app\common\model\HostModel())->isZjmfApi($hostId);
-		(new \App\Services\Logic\RunMap())->saveMap([
-			"host_id" => $hostId, "active_type_param" => [$hostId, $send, "", 0],
-			"description" => "账单支付 - 解除暂停 Host ID:{$hostId}" . ($success ? "成功" : "失败：" . ($result["msg"] ?? "")),
-		], $success ? 1 : 0, $isUpstream ? 400 : 300, 3);
-		return $success;
 	}
 
 	public function postRecharge(int $invoiceId, int $uid, string $amount, ?string $notes, int $occurrence): void

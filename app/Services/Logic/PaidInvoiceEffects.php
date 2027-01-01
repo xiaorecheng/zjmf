@@ -4,6 +4,7 @@ namespace App\Services\Logic;
 
 use App\Jobs\SendMailJob;
 use App\Jobs\SendSmsJob;
+use App\Services\Billing\Core\ProductRefundLedger;
 use app\queue\job\AutoCreate;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
@@ -62,10 +63,11 @@ final class PaidInvoiceEffects
         $this->storeResult($this->effect($itemId, $action)->where('status', 'pending'), 'failed', $error);
     }
 
-    public function hasIncomplete(): bool
+    public function hasIncomplete(array $refundedItems = []): bool
     {
         return DB::table('paid_invoice_effects')->where('dispatch_id', $this->dispatchId)
             ->whereNotIn('action', ['paid_hook', 'before_email_hook'])
+            ->whereNotIn('item_id', $refundedItems)
             ->where('status', '<>', 'completed')->exists();
     }
 
@@ -118,8 +120,8 @@ final class PaidInvoiceEffects
             ->where('d.id', $task['dispatch_id'])->where('item.id', $task['item_id'])
             ->where('item.type', 'host')->where('item.delete_time', 0)
             ->where('i.delete_time', 0)->where('i.status', 'Paid')->whereColumn('i.paid_time', 'd.paid_time')
-            ->first(['item.rel_id', 'd.is_admin']);
-        if (!$dispatch) {
+            ->first(['item.rel_id', 'd.invoice_id', 'd.is_admin', 'i.uid']);
+        if (!$dispatch || isset(ProductRefundLedger::fullyRefundedHosts((int) $dispatch->uid, (int) $dispatch->invoice_id)[$dispatch->rel_id])) {
             return false;
         }
 
@@ -139,6 +141,10 @@ final class PaidInvoiceEffects
             if ($state !== 'Pending') {
                 return $effects->run((int) $task['item_id'], $action, static fn () => false, true);
             }
+            if (isset($payload['free_invoice_id'])
+                && !CheckoutHostCreation::freeHostEligible((int) $dispatch->rel_id, (int) $payload['free_invoice_id'])) {
+                return $effects->run((int) $task['item_id'], $action, static fn () => false, true);
+            }
         }
 
         return $effects->run((int) $task['item_id'], $action, static function () use ($action, $payload, $dispatch): bool {
@@ -148,7 +154,9 @@ final class PaidInvoiceEffects
                     retryByCaller: true,
                 ) === true,
                 $action === 'sms' => (new SendSmsJob($payload))->deliver(),
-                str_starts_with($action, 'mail:') => (new SendMailJob($payload))->deliver(tracked: true),
+                str_starts_with($action, 'mail:') => (new SendMailJob([
+                    'relid' => (int) $dispatch->rel_id, 'invoice_id' => (int) $dispatch->invoice_id,
+                ] + $payload))->deliver(tracked: true),
                 default => false,
             };
         });

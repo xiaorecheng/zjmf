@@ -120,14 +120,17 @@ curl -sS -D - -o /dev/null -H 'Accept: application/json' 'http://127.0.0.1/opena
 
 ## 4. 目录权限
 
-PHP-FPM / Web 服务用户（如 `www:www`）必须对以下目录拥有读写权限：
+检查 PHP-FPM、Worker 和调度进程的实际用户。确认站点用户可写 `storage/framework/`、`storage/logs/`、`bootstrap/cache/` 及业务需要的上传、下载和数据目录。以站点用户执行 Artisan。若日志或编译模板被 root 创建，先查明执行入口，修正该入口与受影响的文件属主。
 
-```bash
-chown -R www:www storage bootstrap/cache uploads downloads data
-chmod -R 775 storage bootstrap/cache
-```
+不要递归放宽整个 `storage/` 的权限。使用文件密钥时保留 [`storage/zjmf-credentials.key`](server-credentials.md) 的 `0600` 权限和正确属主，单独验证可恢复的密钥备份。限制配置缓存和备份的读取权限。
 
-> 注意：若以 `root` 在命令行执行过 `php artisan` 或临时 PHP 脚本，可能生成属主为 `root` 的日志（`storage/logs/laravel.log`）或模板缓存（`storage/framework/views/tp_*.php`），需重新执行上述 `chown` 命令，避免 Web 请求出现 `Permission denied`。
+### 增量发布
+
+1. 从目标功能列出实际依赖。沿路由、控制器、服务、队列消息及消费者检查 `app/`、`routes/`、迁移和依赖版本。页面还要核对 `resources/views/`、`public/plugins/`、`public/themes/` 及[后台生成资源](../resources/admin/README.md)。只发布本次范围内需要的文件。
+2. 逐文件比较线上哈希、来源提交和待发布内容。已有局部补丁时，先在隔离副本还原目标站点的代码组合，验证接口字段和加载顺序。例如后台建单读取 `creation_tasks` 前要确认写入服务实际返回该字段。无法独立切换时安排配套发布或暂缓，避免带入未授权的业务改动。
+3. 在 Web 根目录外保存旧文件、路径、权限、属主、新增项和校验清单，验证可读并准备回退。保留站点环境、安装锁、密钥及用户数据。写入前再次核对旧哈希。先放置向后兼容的依赖，再切换调用方，例如先放共享视图再换插件模板。同一文件系统内原子替换单个文件，多文件不兼容时统一切换。
+4. 用站点 PHP 和实际用户验证加载与渲染，按需更新缓存及[队列进程](#7-队列进程)。核对线上哈希、属主、源站与 CDN 的同一请求、业务响应和新增日志。出现回归时停止扩大发布，按逆序还原旧文件和本次新增项，复测原入口。数据库变更及外部动作需单独核对。
+5. 发布记录保留来源提交或补丁、实际文件清单与哈希、备份位置、验证结果及未发布依赖。区分已修复、已验证、已推送和已上线，不能用仓库提交号代替局部上线清单。
 
 ## 5. 定时任务
 
@@ -178,11 +181,32 @@ chmod -R 775 storage bootstrap/cache
 
 如果当前表前缀下已有表，但缺少 `configuration` 或 `user`，安装命令会拒绝导入。请先恢复缺失表，或改用空库。即使指定 `--force` 也会执行这个检查。独立测试实例安装后可运行 `zjmf:seed-demo` 生成[可选测试数据](demo-test-data.md)，正式安装与升级不会加载这些数据。
 
+`zjmf:install` 不会写入 `database_upgrade_history` 的完成记录，所以全新安装后 `php scripts/upgrade-database.php --check` 显示 `completed: false` 属于预期，并不表示缺少结构：Laravel 安装迁移与业务库专项升级调用相同的实现，全新安装无需再执行 `--apply`。专项升级只面向已有业务库；全新库日后通过 `/update` 覆盖更新时，更新器会先备份再执行一次可重入的专项升级并记下完成记录。
+
 ### 已有业务库升级
 
 部署前备份数据库，在隔离副本核对目标连接及待执行的升级。历史初始化 SQL 位于 `database/legacy/mysql-schema.sql`，包含 `DROP TABLE`，仅用于新建空库或隔离恢复。该文件应留在 `database/legacy/`，因为 Laravel 在没有迁移记录时会自动导入 `database/schema/` 下与连接名称对应的文件，即使指定了 `migrate --path`。
 
-发布代码并执行 `composer install --no-dev --optimize-autoloader`。本次发布要求执行专项升级时，按[原业务库升级流程](database-upgrade-script.md)运行 `scripts/upgrade-database.php --check` 并核对升级范围，再暂停写入者并应用专项升级。该脚本直接升级业务结构，使用独立升级记录。
+`/update` 是**源码覆盖后的数据库更新器**，不是代码上传或发布器。它要求超级管理员会话与 Laravel CSRF；未登录访问返回 HTTP 401，非超级管理员返回 403。预检确认 PHP 8.4.1+、已安装的 Laravel 与 `composer.lock` 一致、`mysql`/`mysqldump` 客户端可执行（MySQL 与 MariaDB 客户端均可；MariaDB 的 `mysqldump` 不接受 MySQL 专有的 `--set-gtid-purged`，更新器按客户端版本自动省略）、私有备份目录可用，并检查业务库升级条件。POST 前还必须实际暂停并排空队列 worker、Cron、MySQL 事件、独立集成程序和其他数据库写入者，再勾选确认。维护模式不能停止已经运行的写入进程。
+
+构建源码覆盖包时，在完成全部代码、依赖锁文件和迁移后，以发布用 PHP 生成专用标记；发布 ID 只允许字母、数字、点、下划线和短横线：
+
+```bash
+/www/server/php/84/bin/php scripts/write-overlay-manifest.php overlay-2027-01-01-2
+```
+
+将生成的 `update/manifest.json` 随源码包覆盖到项目根目录。从 Git 打包源码时请使用 `git -c core.autocrlf=false -c core.eol=lf archive`：在启用了 `core.autocrlf=true` 的 Windows 机器上直接 `git archive` 会把全部文本文件写成 CRLF，Linux 下 `bash scripts/*.sh`、`./artisan` 会直接失败（`fingerprint()` 会归一化行尾，所以这种包能通过预检却跑不起来）。清单中的 `build_sha256` 绑定站点运行时实际加载的全部源码——`app/`、`bootstrap/`、`config/`、`database/migrations/` 与 `database/seeders/`、`lang/`、`public/plugins/`（不含其中的 `vendor`、`node_modules`）、`public/language/`、`resources/views/`、`resources/legacy_config/`、`resources/legacy_captcha/`、`routes/`，以及 `artisan`、`composer.json`、`composer.lock` 和 `public/index.php` 等入口文件——用来拒绝旧清单、不完整覆盖或被改动过的支付插件与模板；清单不包含命令或脚本。覆盖代码、执行 `composer install --no-dev --optimize-autoloader` 并确认站点 PHP/FPM 使用目标 PHP 后，才访问 `/update`。更新页依次创建业务库私有备份、运行现有业务库专项升级并核验，然后执行 `migrate --force`。成功后仅删除项目根目录下只含 `manifest.json` 的 `update/` 空目录，不递归删除其他文件；PHP 运行用户对项目根目录没有写权限时，数据库和迁移照常完成，页面会提示由项目属主执行 `rm -rf update`，之后重新打开更新页点击“继续更新”清除进度记录即可，不需要为此放开项目目录权限。预先处于维护模式的站点不会被更新器自动开放。
+
+更新器在 `storage/framework/overlay-update-state.json` 以 0600 权限保存发布、数据库目标、阶段及私有备份清单路径；它先取本机文件锁，再持有覆盖整个更新周期的 MySQL 命名锁，以串行化共享同一数据库的多节点更新。业务库阶段成功后会先持久化阶段和备份路径，再进入迁移；进入清理阶段后重试只清理目录和完成维护收尾，不会重跑数据库步骤。若浏览器、PHP-FPM 或代理超时，先等待原请求退出并确认互斥锁已释放；然后以 Web 用户和同一套源码在命令行检查或继续同一进度：
+
+```bash
+/usr/sbin/runuser -u www -- /www/server/php/84/bin/php /www/wwwroot/mf/zjmf-laravel13/artisan zjmf:overlay-update
+/usr/sbin/runuser -u www -- /www/server/php/84/bin/php /www/wwwroot/mf/zjmf-laravel13/artisan zjmf:overlay-update --writers-paused
+```
+
+第一条只预检/报告进度；第二条会继续更新，因此仅在重新确认所有数据库写入者仍已暂停后使用。若 `update/` 有清单之外的文件，更新器拒绝递归删除；先人工核对这些文件，再移走确认无用的额外文件并重试。失败处理按阶段区分：业务库阶段在**写入任何数据之前**失败（预检、备份，例如 `mysqldump` 不可用）时，更新器自动解除自己启用的维护模式并清除进度，站点恢复访问，页面和命令行直接给出失败阶段与根因（如 `mysqldump` 的原始报错），修复后重新执行即可；业务库阶段在**已经写入部分数据之后**失败，或迁移阶段失败时，保持维护模式与停写，进度记录保留，页面显示失败阶段、备份清单路径和根因，修复后重新执行会从该阶段续做，或按备份清单恢复。其他意外错误的根因摘要同样写入带追踪号的应用日志。不要直接删除私有进度文件。更新页不下载、解压或执行包内任意脚本，也不替代代码/数据库预备份；旧在线覆盖/解压 API 仍保持禁用。
+
+本次发布要求执行专项升级时，按[原业务库升级流程](database-upgrade-script.md)运行 `scripts/upgrade-database.php --check` 并核对升级范围，再暂停写入者并应用专项升级。该脚本直接升级业务结构，使用独立升级记录。
 
 以 Web 用户应用待执行的 Laravel 迁移。如果本次发布同时要求两种升级，按照对应发布说明安排执行顺序，并先在隔离副本验证。生产库禁用 `migrate:fresh`、`migrate:refresh` 和指向历史初始化 SQL 的 `--schema-path`。
 
@@ -194,7 +218,7 @@ chmod -R 775 storage bootstrap/cache
 
 ### 隔离验收
 
-在项目根目录运行。测试使用随机测试库或内存 SQLite，并在各自的临时目录验证安装锁与升级备份。正式部署仍以目标数据库版本的隔离演练为准。
+在隔离副本根目录运行。数据库测试使用随机 MySQL 测试库，在临时目录验证安装锁与升级备份。正式部署以目标数据库版本的隔离演练为准。
 
 全新安装、数据库会话登录和业务库升级使用 [Docker MySQL 5.7 测试容器](database-refactor-mysql57.md#隔离测试)：
 
@@ -208,22 +232,7 @@ runuser -u www -- env APP_PHP="$APP_PHP" \
   tests/Feature/UpgradeSnapshotTest.php
 ```
 
-仅复跑安装保护、会话迁移和本地版本接口策略时，可使用 SQLite 内存库。该组不验证历史 MySQL 基线导入、原生备份或恢复：
-
-```bash
-APP_PHP=/www/server/php/84/bin/php
-accept_dir=$(mktemp -d)
-trap 'rmdir "$accept_dir"' EXIT
-chmod 0755 "$accept_dir"
-runuser -u www -- env APP_ENV=testing APP_DEBUG=false \
-  APP_KEY="base64:$(openssl rand -base64 32)" APP_CONFIG_CACHE="$accept_dir/config.php" \
-  DB_CONNECTION=sqlite DB_DATABASE=:memory: DB_URL= DB_PREFIX= \
-  CACHE_STORE=array SESSION_DRIVER=array MAIL_MAILER=array QUEUE_CONNECTION=sync ZJMF_TEST_MYSQL=0 \
-  "$APP_PHP" -d disable_functions= -d opcache.enable_cli=0 -d opcache.jit=0 vendor/bin/phpunit \
-  --do-not-cache-result --fail-on-warning --fail-on-deprecation --fail-on-skipped --fail-on-risky \
-  --filter '^(?!(?:.*::)?test_empty_mysql_install_supports_database_session_captcha_and_login$)' \
-  tests/Feature/InstallAndUpgradePolicyTest.php tests/Feature/UpgradeVersionReadCompatibilityTest.php
-```
+仅复核既有 SQLite 专用夹具时，注意 `UpgradeVersionReadCompatibilityTest` 绑定内存库。其结果不覆盖 MySQL 基线导入、原生备份或恢复。
 
 - **安装和升级检查**
   - 仓库自带 QRuser 用户中心和 qrccart 购物车。旧数据库中的主题配置为空或指向已移除的内置主题时，运行时会选用这两套主题。示例子主题 `child-theme-example` 继承 QRuser，部署时需与父主题目录一并发布。
@@ -234,7 +243,7 @@ runuser -u www -- env APP_ENV=testing APP_DEBUG=false \
     ```
 
   - 后台 `/common` 只读取初始化数据。需要补齐旧版邮件和短信通知模板时，以 Web 用户运行 `php artisan zjmf:refresh-notification-templates`。该命令可重复执行，已配置的短信插件可能提交新模板审核。升级后先执行 `000010_link_certification_attempts_to_invoices`，再开放 OpenAPI 实名提交，以原子登记认证记录和对应账单。
-  - 完成迁移及本次发布所需的维护命令后，运行 `php artisan queue:restart` 让常驻 Worker 读取新代码。
+  - 完成迁移和维护命令后，按[队列进程](#7-队列进程)核对重启范围及新进程接管情况。
   - 收款回调启用前执行 `000011_add_gateway_receipt_currency_to_accounts`。新流水保留网关原币、实收及入账汇率。账务金额继续使用客户币种。固定人民币结算的内置网关按后台配置汇率生成付款金额，首次收到回执也按当时的配置汇率核账。变更汇率前核对在途付款。
   - 默认数据库会话表由迁移 `000008_create_sessions_table` 创建。默认前缀下实际表名为 `shd_sessions`，已有同名表及其数据会保留。启用独立的 `SESSION_CONNECTION` 或自定义 `SESSION_TABLE` 时，需在对应连接确认会话表已就位。
   - 同一次发布切换 PHP 代码和后台前端入口。后台会话写请求、客户端网页登录和表单提交使用同源 URL 与 Laravel CSRF 令牌。后台 `config.js` 如设置 `window.global`，应指向同源 API；TLS 由反向代理终止时，将直接代理的 IP 或 CIDR 填入 `ZJMF_TRUSTED_PROXIES`（逗号分隔），由代理覆盖 `X-Forwarded-Proto`、`X-Forwarded-Host`、`X-Forwarded-Port` 和 `X-Forwarded-For`。更新后重建已有的配置缓存。将 `/browser-csrf.js` 作为普通静态资源提供给旧主题与插件页面。
@@ -265,7 +274,7 @@ runuser -u www -- env APP_ENV=testing APP_DEBUG=false \
 
   数据库队列默认使用 `DB_QUEUE_TABLE=laravel_jobs`；若 `.env` 显式配置 `DB_QUEUE_TABLE=jobs`，仍会覆盖新默认值，必须在启动 Laravel Worker 前改为独立表。旧 ThinkPHP 的 `shd_jobs` 表归旧系统使用，其 payload 和 `reserved` 语义与 Laravel 不兼容，两个系统不能共用消费表，也不要直接搬运旧表 payload。若配置 `DB_QUEUE_CONNECTION` 指向其他连接，需核对队列表迁移执行的目标连接。`QUEUE_FAILED_DRIVER=database-uuids` 使用失败任务表记录达到重试上限的异常。回滚两个迁移会删除 Laravel 待处理任务和失败记录，回滚前需备份。
 
-- **队列 Worker**（建议使用 Supervisor 常驻运行）：旧兼容任务默认投递到 `default`；现代任务通过 `ZjmfServiceProvider` 分流到 `billing`、`provision`、`mail`、`sms`，营销任务使用 `SendActivationMarketing`。只监听 `default` 会遗漏其他队列。
+- **队列 Worker**　旧兼容任务默认投递到 `default`；现代任务通过 `ZjmfServiceProvider` 分流到 `billing`、`provision`、`mail`、`sms`，营销任务使用 `SendActivationMarketing`。只监听 `default` 会遗漏其他队列。
   ```bash
   /usr/sbin/runuser -u www -- /www/server/php/84/bin/php /www/wwwroot/mf/zjmf-laravel13/artisan queue:work --queue=default,billing,provision,mail,sms,SendActivationMarketing --sleep=3 --tries=3 --timeout=90 --memory=256
   ```
@@ -288,7 +297,13 @@ runuser -u www -- env APP_ENV=testing APP_DEBUG=false \
 
   后台「系统相关 → 缓存与运行状态」显示本节点检测到的队列 Worker、机器人队列和轮询进程。现有 `zjmf:cron` 从 Linux `/proc` 采集运行数与可识别的 Supervisor 归属，超过 30 分钟未采集会标记为过期。需要立即采集时，可用站点 PHP 以 `www` 执行 `artisan zjmf:runtime-processes`。
 
-  `zjmf:create` 目前仅单次消费历史 `autoCreate` 队列，不能替代 `provision` 或其他队列的常驻 Worker。发布代码后以 `www` 执行 `artisan queue:restart`，并由 Supervisor 拉起加载新代码的进程。可使用 `artisan queue:failed` 查看失败任务；确认失败原因并修复后，再针对指定任务执行 `artisan queue:retry <uuid>`。
+  `zjmf:create` 目前仅单次消费历史 `autoCreate` 队列，不能替代 `provision` 或其他队列的常驻 Worker。可使用 `artisan queue:failed` 查看失败任务；确认失败原因并修复后，再针对指定任务执行 `artisan queue:retry <uuid>`。
+
+  **核对守护方式与平滑接管**
+
+  - 先按项目路径、用户和监听队列定位进程。用 `systemctl status <PID>` 或进程的 cgroup 查所属 systemd 单元，再用 `systemctl show <单元> -p MainPID -p User -p Restart -p ExecStart` 核对。Supervisor 查看 `supervisorctl status` 及对应配置。宝塔同时检查守护配置与计划任务，避免同一组进程被重复托管。启动暂停的服务前先核对积压任务及外发影响。
+  - 只有常驻进程需要加载新代码时才安排重启。确认缓存驱动、前缀和作用范围后，可在项目目录以站点用户执行 `"$APP_PHP" artisan queue:restart`。同一缓存命名空间下的其他 Worker 也可能收到该信号。只更新主队列时，确认目标 PHP Worker 已监听退出信号、守护配置可在正常退出后重新拉起，再定向通知其平滑退出。不要清空 Redis 或为验收重放任务。
+  - 等待在途任务结束，核对新 PID、工作目录、用户、监听队列和日志，分别检查主队列、机器人队列与轮询。未接管时先查退出原因和守护日志，避免额外启动第二套进程。
 
   启用异步已付履约时，迁移 `000009_create_paid_invoice_dispatches_table` 会建立持久派发记录。网关入账、余额支付和后台人工入账在支付事务内登记派发，提交后请求中断时记录仍可补投。`zjmf:cron` 会补投已到重试时间的记录。队列恢复后也可执行 `php artisan zjmf:dispatch-paid-invoices`，或用 `php artisan zjmf:dispatch-paid-invoices 123` 指定本地账单 ID。派发失败的记录在 60 秒后具备补投资格，实际时间取决于 Cron 周期或手动执行时间。Worker 执行异常达到三次后由 `queue:failed` 与 `queue:retry <uuid>` 管理。
 

@@ -14,16 +14,25 @@ shared=(RenewalPromotion ServerCredentialMigration AdminServerCredentialPersiste
 case ${1:-} in
     sqlite)
         export ZJMF_TEST_MYSQL=0 DB_CONNECTION=sqlite DB_DATABASE=:memory:
-        suite=(AppFileSize CartCredentials HostNotes UpstreamProvisioningState ManualResourceSaveCompatibility
+        suite=(AppFileSize VncPageCompatibility VncLaunchTokenPropagation DcimVncHostPasswordToken DcimClientReadRoutes
+            DcimCloudPanelResponse UpstreamProductListCompatibility CartCredentials HostNotes UpstreamProvisioningState ManualResourceSaveCompatibility
             OpenApiHostModuleProjection HostUpstreamDispatch AdminHostDetailProjection AdminTicketHostMissingDefaults AdminBusinessMissingDefaults
-            SecurityHeaders LegacyAdminQuerySource LegacyDebugOutput HpjGatewayReceipt
+            SecurityHeaders LegacyAdminQuerySource LegacyDebugOutput
             UpstreamHostHeaderCompatibility HomeHostHeaderRegression OpenApiDocumentSignatureCompatibility
-            ClientHostDetailsWorkflow InvoiceBalanceWorkflow AutomaticRenewal RenewalSuspension BalanceRenewalFulfillment PaidRenewalRecovery "${shared[@]}")
+            ClientHostDetailsWorkflow InvoiceBalanceWorkflow AutomaticRenewal RenewalSuspension BalanceRenewalFulfillment PaidRenewalRecovery
+            EpayGatewayCompatibility MccertCertificationPlugin OverlayUpdatePackage DatabaseUpgradeFailureReport BrowserRequestForgery
+            "${shared[@]}")
         runner=("$APP_PHP" -d disable_functions= -d opcache.enable_cli=0 -d memory_limit=1G vendor/bin/phpunit --do-not-cache-result)
         ;;
     mysql)
         suite=(FreshMysqlInstallation RenewalPromotionMysqlConcurrency RenewalBalancePaymentMysqlConcurrency CheckoutCartMysqlConcurrency
-            UpstreamExpiryMonitor "${shared[@]}")
+            UpstreamExpiryMonitor AutomaticRenewal BalanceRenewalFulfillment CronHostExpiry CheckoutHostCreationRecovery ZjmfHostCreateWorkflow
+            CheckoutChannelCompatibility PaidInvoiceEffectRefund CartCheckoutOsCompatibility PluginBladeTheme QruserBladeParity
+            TemplatePaymentWorkflow AdminManualInvoiceWorkflow AdminOrderDeliveryMysql CheckoutRetryRedirect CertificationSubmissionWorkflow
+            AdminProductUpstreamEdit CustomOptionMargins AdminOrderOptionalOsCompatibility BusinessDatabaseUpgrade CronCandidateSnapshot
+            DcimAddOnMysqlConcurrency DcimAddOnOrder HomeAcceptanceDefaultsRegression HomeCartUpstreamContract
+            RegistrationEmailAllowlistSettings RemovedDriverUpgradePath RenewalAndCreditRepaymentAccounting
+            HpjGatewayReceipt InvoicePartialRefundDisplay MccertCertificationPlugin "${shared[@]}")
         runner=(bash scripts/test-mysql57.sh)
         ;;
     *) echo 'Usage: bash scripts/test-regression.sh sqlite|mysql' >&2; exit 2 ;;
