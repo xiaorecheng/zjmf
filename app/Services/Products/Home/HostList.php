@@ -5,6 +5,7 @@ namespace App\Services\Products\Home;
 use App\Services\Logic\ClientHostDetails;
 use App\Services\Logic\ClientHostListRelations;
 use App\Services\Logic\HostUpstreamBinding;
+use App\Support\ContactPermissions;
 use think\db\Query;
 
 final class HostList
@@ -67,6 +68,7 @@ final class HostList
 	 */
 	public function getList(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'products');
 		$uid = $request->uid;
 		$groupid = input("get.groupid", 0);
 		$page = $request->page ?? input("get.page", 1, "intval");
@@ -126,7 +128,6 @@ final class HostList
 				}
 			};
 			$count = \App\Support\ThinkDbBridge::name("host")->alias("h")->leftJoin("products p", "p.id=h.productid")->where($where)->where($whereArea)->count();
-			$max_page = ceil($count / $page);
 			$data = \App\Support\ThinkDbBridge::name("host")->field("h.orderid")->field("h.id,h.domain,h.initiative_renew,h.domainstatus,h.regdate,h.dedicatedip,h.assignedips,h.nextduedate,h.remark  notes,h.nextinvoicedate,h.firstpaymentamount,h.amount,h.billingcycle,h.os,h.os_url,h.dcimid,h.dcim_os,b.os server_os,p.name as productname,p.id as pid,p.pay_type")->alias("h")->leftJoin("products p", "p.id=h.productid")->leftJoin("dcim_servers b", "h.serverid=b.serverid")->where($where)->where($whereArea)->withAttr("assignedips", function ($value) {
 				if (!empty($value)) {
 					return explode(",", $value);
@@ -138,7 +139,6 @@ final class HostList
 			})->page($page)->limit($limit);
 		} else {
 			$count = \App\Support\ThinkDbBridge::name("host")->alias("h")->leftJoin("products p", "p.id=h.productid")->where($where)->count();
-			$max_page = ceil($count / $page);
 			$data = \App\Support\ThinkDbBridge::name("host")->field("h.orderid")->field("h.id,h.domain,h.initiative_renew,h.domainstatus,h.regdate,h.dedicatedip,h.assignedips,h.nextduedate,h.remark  notes,h.nextinvoicedate,h.firstpaymentamount,h.amount,h.billingcycle,h.os,h.os_url,h.dcimid,h.dcim_os,b.os server_os,p.name as productname,p.id as pid,p.pay_type")->alias("h")->leftJoin("products p", "p.id=h.productid")->leftJoin("dcim_servers b", "h.serverid=b.serverid")->where($where)->withAttr("assignedips", function ($value) {
 				if (!empty($value)) {
 					return explode(",", $value);
@@ -149,6 +149,7 @@ final class HostList
 				return json_decode((string) $value, true);
 			})->group("h.id")->page($page)->limit($limit);
 		}
+		$max_page = ceil($count / $page);
 		HostUpstreamBinding::project($data, 'h', 'p', ['api_type', 'zjmf_api_id', 'product_type' => 'type']);
 		if ($orderby === "domainstatus") {
 			$data = $data->orderField("domainstatus", ["Suspended", "Active", "Pending"], $sort)->select()->toArray();
@@ -236,6 +237,7 @@ final class HostList
 	 */
 	public function postRemark(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'manageproducts');
 		$uid = $request->uid;
 		$id = input("post.id", 0, "intval");
 		$remark = input("post.remark", "");
@@ -264,6 +266,7 @@ final class HostList
 	 */
 	public function postSaveCate(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'manageproducts');
 		$uid = $request->uid;
 		$cate_id = $request->param("cate_id");
 		$cate_name = $request->param("cate_name");
@@ -294,6 +297,7 @@ final class HostList
 	 */
 	public function deleteCate(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'manageproducts');
 		$uid = $request->uid;
 		$cate_id = $request->param("cate_id");
 		if (empty($cate_id)) {
@@ -322,6 +326,7 @@ final class HostList
 	 */
 	public function postTransferCate(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'manageproducts');
 		$uid = $request->uid;
 		$param = $request->param();
 		$host_id = $param["host_id"] ?? 0;

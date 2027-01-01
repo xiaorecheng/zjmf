@@ -3,12 +3,14 @@
 namespace App\Services\Tickets\Home;
 
 use App\Services\Tickets\TicketHost;
+use App\Support\ContactPermissions;
 
 final class TicketQueries
 {
 
 	public function getOpenTicketPage(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'tickets');
 		$uid = $request->uid;
 		$can = cmf_get_conf("nologin_send_ticket", 0);
 		if (empty($uid) && empty($can)) {
@@ -51,6 +53,7 @@ final class TicketQueries
 
 	public function getDepartmentList(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'tickets');
 		$uid = $request->uid;
 		$can = cmf_get_conf("nologin_send_ticket", 0);
 		if (empty($uid) && empty($can)) {
@@ -71,6 +74,7 @@ final class TicketQueries
 
 	public function ticketDetail(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'tickets');
 		$params = input("get.");
 		$uid = $request->uid;
 		$tid = $params["tid"] ?? "";
@@ -192,8 +196,7 @@ final class TicketQueries
 		$ticket["department"] = \App\Support\ThinkDbBridge::name("ticket_department")->where("id", $ticket["dptid"])->find();
 		[$ticket['host_id'], $ticket['host']] = TicketHost::display((int) $ticket['host_id'], (int) $uid);
 		$ticket["product"] = "";
-		$priority = ["high" => "高", "medium" => "中", "low" => "低"];
-		$ticket["priority"] = $priority[$ticket["priority"]] ?? "";
+		$ticket["priority"] = ["high" => "高", "medium" => "中", "low" => "低"][$ticket["priority"]] ?? "";
 		$result["status"] = 200;
 		$result["data"] = ["list" => $list, "ticket" => $ticket, "evaluate" => $evaluate, "feedback_request" => $department["feedback_request"] ?? 0];
 		return jsons($result);
@@ -201,6 +204,7 @@ final class TicketQueries
 
 	public function getList(\think\Request $request)
 	{
+		ContactPermissions::require($request->laravelRequest(), 'tickets');
 		$param = $request->param();
 		$page = ($param["page"] ?? 0) >= 1 ? intval($param["page"]) : config("page");
 		$limit = ($param["limit"] ?? 0) >= 1 ? intval($param["limit"]) : 20;
